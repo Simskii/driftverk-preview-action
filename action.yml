@@ -1,5 +1,5 @@
 name: Driftverk PR Preview
-description: Claim a Driftverk prepared preview for a pull request, wait until it is running, and delete it when the pull request closes.
+description: Claim a Driftverk prepared preview for a pull request, optionally run an update command inside it, report its URLs, and delete it when the pull request closes.
 author: Driftverk
 branding:
   icon: package
@@ -7,8 +7,8 @@ branding:
 
 inputs:
   api-key:
-    description: Driftverk preview automation API key. Store it as a secret. Cleanup needs the delete scope.
-    required: true
+    description: Driftverk preview automation API key. Store it as a secret. Required unless skip-if-missing-key is true. Cleanup needs the delete scope.
+    required: false
   project-setup:
     description: Driftverk project setup ID to claim the prepared preview from.
     required: true
@@ -17,22 +17,68 @@ inputs:
     required: false
     default: https://app.driftverk.com
   timeout:
-    description: How long to wait for the preview to be running, in minutes. A plain number means minutes (12 = 12 minutes); "12m" is also accepted.
+    description: Overall timeout in minutes covering claim, environment wake, and command execution. A plain number means minutes (12 = 12 minutes); "12m" is also accepted.
     required: false
     default: "12"
   github-token:
-    description: Token used to read the pull request and write the sticky comment. Needs pull-requests write permission.
+    description: Token used to read the pull request, resolve optional workflow artifacts, and write the sticky comment. Needs pull-requests write (and actions read when using artifact inputs).
     required: false
     default: ${{ github.token }}
+  command:
+    description: Optional trusted shell command to run as root inside the environment after checking out the pull request head commit.
+    required: false
+    default: ""
+  repo-dir:
+    description: Optional absolute path inside the environment to run command in. Defaults to the environment's workspace_path.
+    required: false
+    default: ""
+  artifact-id:
+    description: Optional numeric GitHub Actions artifact ID whose signed download URL is resolved after claim and exported to command. Wins over artifact-name if both are set.
+    required: false
+    default: ""
+  artifact-name:
+    description: Optional GitHub Actions artifact name in the current workflow run whose signed download URL is resolved after claim and exported to command.
+    required: false
+    default: ""
+  artifact-env:
+    description: Environment variable name exported to command for the resolved artifact download URL.
+    required: false
+    default: PREVIEW_CLIENT_ARTIFACT_URL
+  comment:
+    description: Whether to post or update the sticky pull request comment.
+    required: false
+    default: "true"
+  comment-marker:
+    description: Single-line marker placed on line 1 of the sticky pull request comment to identify it for updates. Supports {sha}.
+    required: false
+    default: "<!-- driftverk-preview -->"
+  comment-marker-prefix:
+    description: Optional single-line prefix matched against line 1 of existing comments authored by github-actions[bot] or the token owner. Supports {sha}.
+    required: false
+    default: ""
+  comment-template:
+    description: Optional custom comment body placed after the marker. Supports {status}, {url}, {links}, {error}, {run-url}, and {sha}; lines containing an empty {url} or {error} are omitted.
+    required: false
+    default: ""
+  port-labels:
+    description: Optional comma-separated port=Label pairs (for example 8080=Web,4000=API) used to label and order public port links in the comment.
+    required: false
+    default: ""
+  skip-if-missing-key:
+    description: When true and api-key is empty, log a notice, set status=skipped, and exit 0 without calling Driftverk or GitHub.
+    required: false
+    default: "false"
 
 outputs:
   url:
-    description: Public preview URL when available. Empty when the environment has no public port URL, and after cleanup.
+    description: Public preview URL when available. Empty when the environment has no public port URL, on skip/supersede, and after cleanup.
   environment-id:
     description: Driftverk environment ID.
   error:
     description: Redacted error message on failure. Empty on success.
+  status:
+    description: Result status (ready, deleted, absent, skipped, superseded, or failed).
 
 runs:
-  using: node20
+  using: node24
   main: dist/index.js

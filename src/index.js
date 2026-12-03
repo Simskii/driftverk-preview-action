@@ -1,6 +1,6 @@
 import * as core from '@actions/core';
 import * as github from '@actions/github';
-import { run, parseTimeoutMinutes } from './preview.js';
+import { run, parseTimeoutMinutes, parseBoolean } from './preview.js';
 import { redact } from './redact.js';
 
 async function main() {
@@ -10,25 +10,45 @@ async function main() {
   for (const secret of secrets) if (secret) core.setSecret(secret);
   let result;
   try {
-    if (!apiKey) throw new Error('Input required and not supplied: api-key');
-    const inputs = {
-      apiKey,
-      githubToken,
-      projectSetup: core.getInput('project-setup', { required: true }),
-      apiUrl: core.getInput('api-url') || 'https://app.driftverk.com',
-      timeoutMs: parseTimeoutMinutes(core.getInput('timeout') || '12') * 60_000,
-    };
-    const context = github.context;
-    if (!context.runAttempt) context.runAttempt = Number(process.env.GITHUB_RUN_ATTEMPT || 1);
-    result = await run({
-      inputs,
-      context,
-      octokit: github.getOctokit(githubToken),
-      fetch: globalThis.fetch,
-      sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
-      now: () => Date.now(),
-      log: { info: core.info, notice: core.notice, warning: core.warning, error: core.error },
-    });
+    const skipIfMissingKey = parseBoolean(core.getInput('skip-if-missing-key'), false);
+    if (skipIfMissingKey && !apiKey.trim()) {
+      core.notice('Skipping Driftverk preview because api-key is not set');
+      result = { outcome: 'skipped', url: '', environmentId: '', error: '' };
+    } else {
+      if (!apiKey.trim()) throw new Error('Input required and not supplied: api-key');
+      const inputs = {
+        apiKey,
+        githubToken,
+        projectSetup: core.getInput('project-setup', { required: true }),
+        apiUrl: core.getInput('api-url') || 'https://app.driftverk.com',
+        timeoutMs: parseTimeoutMinutes(core.getInput('timeout') || '12') * 60_000,
+        command: core.getInput('command'),
+        repoDir: core.getInput('repo-dir'),
+        artifactId: core.getInput('artifact-id'),
+        artifactName: core.getInput('artifact-name'),
+        artifactEnv: core.getInput('artifact-env'),
+        comment: parseBoolean(core.getInput('comment'), true),
+        commentMarker: core.getInput('comment-marker'),
+        commentMarkerPrefix: core.getInput('comment-marker-prefix', { trimWhitespace: false }),
+        commentTemplate: core.getInput('comment-template'),
+        portLabels: core.getInput('port-labels'),
+        skipIfMissingKey,
+      };
+      const context = github.context;
+      if (!context.runAttempt) context.runAttempt = Number(process.env.GITHUB_RUN_ATTEMPT || 1);
+      if (!context.runId && process.env.GITHUB_RUN_ID) context.runId = Number(process.env.GITHUB_RUN_ID);
+      if (!context.apiUrl && process.env.GITHUB_API_URL) context.apiUrl = process.env.GITHUB_API_URL;
+      result = await run({
+        inputs,
+        context,
+        octokit: github.getOctokit(githubToken),
+        fetch: globalThis.fetch,
+        sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
+        now: () => Date.now(),
+        log: { info: core.info, notice: core.notice, warning: core.warning, error: core.error },
+        setSecret: core.setSecret,
+      });
+    }
   } catch (error) {
     result = { outcome: 'failed', url: '', environmentId: '', error: redact(error?.message ?? error, secrets) };
   }
@@ -36,6 +56,7 @@ async function main() {
   core.setOutput('url', result.url);
   core.setOutput('environment-id', result.environmentId);
   core.setOutput('error', result.error);
+  core.setOutput('status', result.outcome);
   if (result.outcome === 'failed') core.setFailed(result.error);
   else if (result.url) core.info(`Preview URL: ${result.url}`);
 }

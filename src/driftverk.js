@@ -1,4 +1,6 @@
 // Minimal client for the Driftverk control-plane API.
+import { safeUrl } from './comment.js';
+import { wrapFetchError } from './network.js';
 
 export class DriftverkError extends Error {
   constructor(message, { status, code, environmentId } = {}) {
@@ -13,18 +15,25 @@ export class DriftverkError extends Error {
 export function createClient({ apiUrl, apiKey, fetch, requestTimeoutMs = 30_000 }) {
   const origin = new URL(apiUrl).origin;
 
-  async function request(method, path, { body, idempotencyKey } = {}) {
+  async function request(method, path, { body, idempotencyKey, phase } = {}) {
     const headers = { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
-    const response = await fetch(origin + path, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-      redirect: 'error',
-      signal: AbortSignal.timeout(requestTimeoutMs),
-    });
-    const text = await response.text();
+    const url = origin + path;
+    let response;
+    let text;
+    try {
+      response = await fetch(url, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        redirect: 'error',
+        signal: AbortSignal.timeout(requestTimeoutMs),
+      });
+      text = await response.text();
+    } catch (error) {
+      throw wrapFetchError(error, { phase, url, status: response?.status });
+    }
     let json = null;
     try { json = text ? JSON.parse(text) : null; } catch { json = null; }
     return { status: response.status, ok: response.ok, json };
@@ -43,12 +52,12 @@ export function apiError(action, response) {
 }
 
 // Lists all environments, following next_cursor when the API paginates.
-export async function listEnvironments(client) {
+export async function listEnvironments(client, { phase } = {}) {
   const environments = [];
   let cursor = '';
   for (let page = 0; page < 100; page++) {
     const path = '/v1/environments' + (cursor ? `?cursor=${encodeURIComponent(cursor)}` : '');
-    const response = await client.request('GET', path);
+    const response = await client.request('GET', path, { phase });
     if (!response.ok) throw apiError('Listing environments', response);
     environments.push(...(response.json?.data ?? []));
     cursor = response.json?.next_cursor;
@@ -58,8 +67,8 @@ export async function listEnvironments(client) {
 }
 
 // Returns the live environment claimed with this key for this project setup, or null.
-export async function findPreviewEnvironment(client, { key, projectSetup }) {
-  const matches = (await listEnvironments(client)).filter(env =>
+export async function findPreviewEnvironment(client, { key, projectSetup, phase }) {
+  const matches = (await listEnvironments(client, { phase })).filter(env =>
     env.preview_claim_key === key && env.preview_template_id === projectSetup && env.state !== 'deleted');
   if (matches.length > 1) {
     throw new DriftverkError(`Found ${matches.length} environments for preview ${key}; expected at most one`);
@@ -67,8 +76,8 @@ export async function findPreviewEnvironment(client, { key, projectSetup }) {
   return matches[0] ?? null;
 }
 
-export async function getEnvironment(client, id) {
-  const response = await client.request('GET', `/v1/environments/${encodeURIComponent(id)}`);
+export async function getEnvironment(client, id, { phase } = {}) {
+  const response = await client.request('GET', `/v1/environments/${encodeURIComponent(id)}`, { phase });
   if (!response.ok) throw apiError('Reading environment', response);
   return response.json?.data ?? {};
 }
@@ -90,8 +99,40 @@ export function environmentDetails(env) {
 // Only ports in public_ports are public; an unlisted preview_port requires a signed grant.
 export function environmentPublicUrl(env) {
   if (!Array.isArray(env?.preview_urls) || !Array.isArray(env?.public_ports)) return '';
-  const publicPorts = new Set(env.public_ports);
-  const publicUrls = env.preview_urls.filter(entry => entry?.url && publicPorts.has(entry.port));
-  const main = env.preview_port != null ? publicUrls.find(entry => entry.port === env.preview_port) : null;
+  const publicPorts = new Set(env.public_ports.map(Number));
+  const publicUrls = env.preview_urls
+    .map(entry => ({ port: Number(entry?.port), url: safeUrl(entry?.url) }))
+    .filter(entry => entry.url && publicPorts.has(entry.port));
+  const main = env.preview_port != null ? publicUrls.find(entry => entry.port === Number(env.preview_port)) : null;
   return main?.url ?? publicUrls[0]?.url ?? '';
+}
+
+// Public { port, url } entries from the claim map and/or GET environment array.
+export function environmentPublicLinks(claim, env) {
+  const byPort = new Map();
+  const hasPublicPorts = Array.isArray(env?.public_ports);
+  const publicPorts = hasPublicPorts ? new Set(env.public_ports.map(Number)) : null;
+
+  if (Array.isArray(env?.preview_urls) && hasPublicPorts) {
+    for (const entry of env.preview_urls) {
+      const port = Number(entry?.port);
+      if (!Number.isInteger(port) || port <= 0 || !publicPorts.has(port)) continue;
+      const url = safeUrl(entry?.url);
+      if (url) byPort.set(port, url);
+    }
+  }
+
+  if (claim?.preview_urls && typeof claim.preview_urls === 'object' && !Array.isArray(claim.preview_urls)) {
+    for (const [rawPort, rawUrl] of Object.entries(claim.preview_urls)) {
+      const port = Number(rawPort);
+      if (!Number.isInteger(port) || port <= 0) continue;
+      if (hasPublicPorts && !publicPorts.has(port)) continue;
+      const url = safeUrl(rawUrl);
+      if (url && !byPort.has(port)) byPort.set(port, url);
+    }
+  }
+
+  return [...byPort.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([port, url]) => ({ port, url }));
 }
