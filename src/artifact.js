@@ -1,4 +1,5 @@
 // Resolves a short-lived GitHub Actions artifact download URL for the command step.
+import { urlHostPath, wrapFetchError } from './network.js';
 
 export const DEFAULT_ARTIFACT_ENV = 'PREVIEW_CLIENT_ARTIFACT_URL';
 const ARTIFACT_ID_RE = /^[1-9][0-9]*$/;
@@ -20,21 +21,29 @@ export function parseArtifactConfig({ artifactId, artifactName, artifactEnv } = 
   return { id, name: id ? '' : name, envName };
 }
 
-async function findRunArtifactId({ apiUrl, owner, repo, runId, name, githubToken, fetch }) {
+async function findRunArtifactId({ apiUrl, owner, repo, runId, name, githubToken, fetch, log }) {
   const base = apiUrl.replace(/\/+$/, '');
+  log?.info('phase: artifact-list');
   const matches = [];
   let seen = 0;
   for (let page = 1; page <= MAX_ARTIFACT_PAGES; page++) {
     const url = `${base}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${encodeURIComponent(runId)}/artifacts?per_page=100&page=${page}`;
-    const response = await fetch(url, {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${githubToken}`, Accept: 'application/vnd.github+json' },
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-    if (!response.ok) {
-      throw new Error(`Listing workflow run artifacts failed: HTTP ${response.status}`);
+    let response;
+    let text;
+    try {
+      response = await fetch(url, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${githubToken}`, Accept: 'application/vnd.github+json' },
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+      if (!response.ok) {
+        throw new Error(`Listing workflow run artifacts failed: HTTP ${response.status}`);
+      }
+      text = await response.text();
+    } catch (error) {
+      if (response && !response.ok) throw error;
+      throw wrapFetchError(error, { phase: 'artifact-list', url, status: response?.status });
     }
-    const text = await response.text();
     const json = text ? JSON.parse(text) : {};
     const items = Array.isArray(json?.artifacts) ? json.artifacts : [];
     for (const item of items) {
@@ -59,22 +68,31 @@ async function findRunArtifactId({ apiUrl, owner, repo, runId, name, githubToken
 }
 
 export async function resolveArtifactUrl({
-  config, apiUrl, owner, repo, runId, githubToken, fetch, setSecret, secrets,
+  config, apiUrl, owner, repo, runId, githubToken, fetch, setSecret, secrets, log,
 }) {
   const base = (apiUrl || 'https://api.github.com').replace(/\/+$/, '');
   const id = config.id || await findRunArtifactId({
-    apiUrl: base, owner, repo, runId, name: config.name, githubToken, fetch,
+    apiUrl: base, owner, repo, runId, name: config.name, githubToken, fetch, log,
   });
 
-  const download = await fetch(
-    `${base}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/artifacts/${encodeURIComponent(id)}/zip`,
-    {
+  log?.info('phase: artifact-lookup');
+  const zipUrl = `${base}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/artifacts/${encodeURIComponent(id)}/zip`;
+  let download;
+  try {
+    download = await fetch(zipUrl, {
       method: 'GET',
       headers: { Authorization: `Bearer ${githubToken}`, Accept: 'application/vnd.github+json' },
       redirect: 'manual',
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    },
-  );
+    });
+  } catch (error) {
+    throw wrapFetchError(error, { phase: 'artifact-lookup', url: zipUrl });
+  }
+  if (download.type === 'opaqueredirect' || download.status === 0) {
+    throw new Error(
+      `artifact-lookup (${urlHostPath(zipUrl)}): redirect Location header is unreadable (response type: ${download.type || 'unknown'}, HTTP ${download.status})`,
+    );
+  }
   const artifactURL = download.headers?.get?.('location');
   if (download.status !== 302 || !artifactURL?.startsWith('https://')) {
     throw new Error(`Artifact download URL unavailable: HTTP ${download.status}`);

@@ -1,6 +1,7 @@
 // In-environment update command execution, mirroring Driftverk CLI `preview up`.
 import { redact } from './redact.js';
 import { DriftverkError, apiError, getEnvironment } from './driftverk.js';
+import { withNetworkRetry } from './network.js';
 
 export const MAX_COMMAND_LENGTH = 8_000;
 export const MAX_REPO_DIR_LENGTH = 1_000;
@@ -62,7 +63,7 @@ export async function fetchExecutionOutputTail({ client, executionId, log, secre
     let after = '0';
     for (let page = 0; page < MAX_OUTPUT_PAGES; page++) {
       const path = `/v1/executions/${encodeURIComponent(executionId)}/output?after=${encodeURIComponent(after)}`;
-      const response = await client.request('GET', path);
+      const response = await client.request('GET', path, { phase: 'execution-poll' });
       if (!response.ok) {
         log.warning(`Could not read command output: ${redact(apiError('Reading execution output', response).message, secrets)}`);
         break;
@@ -106,17 +107,31 @@ export async function runExecution({
   }
 
   const execPath = `/v1/environments/${encodeURIComponent(environmentId)}/executions`;
+  log.info('phase: execution-create');
   let response;
   for (;;) {
     const remainingMs = deadline - now();
     if (remainingMs <= 0) {
       throw new DriftverkError('Preview command timed out before starting', { environmentId });
     }
-    const timeoutSeconds = Math.max(1, Math.min(3_600, Math.ceil(remainingMs / 1_000)));
-    const body = { command: script, cwd, timeout_seconds: timeoutSeconds };
-    if (sequence != null) body.preview_sequence = sequence;
 
-    response = await client.request('POST', execPath, { body, idempotencyKey });
+    response = await withNetworkRetry({
+      phase: 'execution-create',
+      deadline,
+      sleep,
+      now,
+      log,
+      fn: () => {
+        const currentRemainingMs = deadline - now();
+        if (currentRemainingMs <= 0) {
+          throw new DriftverkError('Preview command timed out before starting', { environmentId });
+        }
+        const timeoutSeconds = Math.max(1, Math.min(3_600, Math.ceil(currentRemainingMs / 1_000)));
+        const body = { command: script, cwd, timeout_seconds: timeoutSeconds };
+        if (sequence != null) body.preview_sequence = sequence;
+        return client.request('POST', execPath, { body, idempotencyKey, phase: 'execution-create' });
+      },
+    });
     const code = response.json?.error?.code;
     if (response.status === 409 && code === 'preview_superseded') {
       throw new DriftverkError(
@@ -147,8 +162,16 @@ export async function runExecution({
   log.info(`Started preview command execution ${executionId}`);
 
   const pollPath = `/v1/executions/${encodeURIComponent(executionId)}`;
+  log.info('phase: execution-poll');
   for (;;) {
-    const poll = await client.request('GET', pollPath);
+    const poll = await withNetworkRetry({
+      phase: 'execution-poll',
+      deadline,
+      sleep,
+      now,
+      log,
+      fn: () => client.request('GET', pollPath, { phase: 'execution-poll' }),
+    });
     if (!poll.ok) {
       const err = apiError('Reading execution', poll);
       err.environmentId = environmentId;

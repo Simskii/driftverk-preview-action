@@ -9,8 +9,10 @@ import {
 } from './comment.js';
 import { prepareUpdateCommand, runExecution } from './execution.js';
 import { parseArtifactConfig, resolveArtifactUrl } from './artifact.js';
+import { withNetworkRetry } from './network.js';
 
 export const POLL_INTERVAL_MS = 2_000;
+export const WAIT_PROGRESS_LOG_INTERVAL_MS = 30_000;
 export const CLEANUP_PENDING_RETRIES = 12;
 export const CLEANUP_PENDING_DELAY_MS = 5_000;
 const FAILED_STATES = new Set(['failed', 'degraded', 'deleted']);
@@ -70,9 +72,17 @@ export async function claimAndWait({
   if (sequence != null) claimBody.sequence = sequence;
   if (revision) claimBody.revision = revision;
 
+  log.info('phase: claim');
   let response;
   for (let attempt = 1; ; attempt++) {
-    response = await client.request('POST', claimPath, { body: claimBody, idempotencyKey });
+    response = await withNetworkRetry({
+      phase: 'claim',
+      deadline,
+      sleep,
+      now,
+      log,
+      fn: () => client.request('POST', claimPath, { body: claimBody, idempotencyKey, phase: 'claim' }),
+    });
     const code = response.json?.error?.code;
     if (response.status === 409 && code === 'preview_cleanup_pending' && attempt < CLEANUP_PENDING_RETRIES) {
       log.info(`Previous preview is still being deleted; retrying claim (attempt ${attempt + 1}/${CLEANUP_PENDING_RETRIES})`);
@@ -108,11 +118,20 @@ export async function claimAndWait({
   if (!environmentId) throw new DriftverkError('Claim response did not include environment_id');
   log.info(`Claimed environment ${environmentId} (source: ${claim.source ?? 'unknown'})`);
 
+  log.info('phase: wait-poll');
   let lastEnv = null;
+  let lastProgressLog = now();
   for (;;) {
     let env;
     try {
-      env = await getEnvironment(client, environmentId);
+      env = await withNetworkRetry({
+        phase: 'wait-poll',
+        deadline,
+        sleep,
+        now,
+        log,
+        fn: () => getEnvironment(client, environmentId, { phase: 'wait-poll' }),
+      });
     } catch (error) {
       error.environmentId = environmentId;
       const details = await readEnvironmentDetails({ client, environmentId, fallbackEnv: lastEnv, log, secrets });
@@ -122,6 +141,7 @@ export async function claimAndWait({
     lastEnv = env;
 
     if (env.state === 'running' && !env.active_operation) {
+      log.info('phase: wait-poll done, state=running');
       const links = environmentPublicLinks(claim, env);
       const url = safeUrl(claim.preview_url) || environmentPublicUrl(env) || links[0]?.url || '';
       return { environmentId, url, links, environment: env, deadline };
@@ -138,18 +158,23 @@ export async function claimAndWait({
         { environmentId, environment: env },
       );
     }
+    if (now() - lastProgressLog >= WAIT_PROGRESS_LOG_INTERVAL_MS) {
+      log.info(`phase: wait-poll (state=${env.state ?? 'unknown'}, active_operation=${env.active_operation || 'none'})`);
+      lastProgressLog = now();
+    }
     await sleep(POLL_INTERVAL_MS);
   }
 }
 
 export async function cleanup({ client, key, projectSetup, idempotencyKey, log, secrets = [] }) {
-  const env = await findPreviewEnvironment(client, { key, projectSetup });
+  log.info('phase: cleanup');
+  const env = await findPreviewEnvironment(client, { key, projectSetup, phase: 'cleanup' });
   if (!env) {
     log.info(`No preview environment found for ${key}; nothing to delete`);
     return { environmentId: '', deleted: false };
   }
   const environmentId = env.id ?? env.environment_id;
-  const response = await client.request('DELETE', `/v1/environments/${encodeURIComponent(environmentId)}`, { idempotencyKey });
+  const response = await client.request('DELETE', `/v1/environments/${encodeURIComponent(environmentId)}`, { idempotencyKey, phase: 'cleanup' });
   if (response.status === 404) {
     log.info(`Environment ${environmentId} is already gone`);
     return { environmentId, deleted: false };
@@ -271,6 +296,7 @@ export async function run({ inputs, context, octokit, fetch, sleep, now, log, se
               fetch,
               setSecret,
               secrets,
+              log,
             });
             finalScript = prepareUpdateCommand({
               command: String(rawCommand),

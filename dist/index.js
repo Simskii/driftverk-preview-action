@@ -37624,8 +37624,122 @@ async function upsertComment(octokit, { owner, repo, issueNumber, body, marker =
   }
 }
 
+;// CONCATENATED MODULE: ./src/network.js
+// Network error formatting (with phase, cause, and query-free host+path) and transient retry helper.
+
+
+const NETWORK_RETRY_MAX = 3;
+const NETWORK_RETRY_BASE_MS = 1_000;
+
+const RETRIABLE_CODES = new Set([
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'ECONNREFUSED',
+  'EAI_AGAIN',
+  'ENOTFOUND',
+]);
+
+function isRetriableCode(code) {
+  if (typeof code !== 'string' || !code) return false;
+  if (RETRIABLE_CODES.has(code)) return true;
+  return code.startsWith('UND_ERR_') && code !== 'UND_ERR_ABORTED';
+}
+
+function urlHostPath(value) {
+  if (!value) return '';
+  try {
+    const parsed = new URL(String(value));
+    return `${parsed.host}${parsed.pathname}`;
+  } catch {
+    return '';
+  }
+}
+
+function describeFetchError(error, { phase, url, status, secrets = [] } = {}) {
+  const hostPath = urlHostPath(url);
+  const httpStatus = status ?? (typeof error?.status === 'number' ? error.status : undefined);
+  const header = [
+    phase || '',
+    hostPath ? `(${hostPath})` : '',
+    httpStatus != null ? `HTTP ${httpStatus}` : '',
+  ].filter(Boolean).join(' ');
+
+  const rawName = typeof error?.name === 'string' ? error.name : '';
+  const message = error?.message ?? String(error ?? 'unknown error');
+  const errCode = typeof error?.code === 'string' ? error.code : '';
+  const includeName = rawName && rawName !== 'Error' && rawName !== 'DriftverkError' && !message.startsWith(`${rawName}:`);
+  let detail = includeName ? `${rawName}: ${message}` : message;
+  if (errCode && !detail.includes(errCode)) detail += ` [${errCode}]`;
+
+  const cause = error?.cause;
+  const causeCode = typeof cause?.code === 'string' ? cause.code : '';
+  const causeMessage = typeof cause?.message === 'string' ? cause.message : '';
+  const causeParts = [];
+  if (causeCode) causeParts.push(causeCode);
+  if (causeMessage && causeMessage !== message && causeMessage !== causeCode) causeParts.push(causeMessage);
+  if (causeParts.length > 0) detail += ` (cause: ${causeParts.join(': ')})`;
+
+  const full = header ? `${header}: ${detail}` : detail;
+  return redact(full, secrets);
+}
+
+function wrapFetchError(error, { phase, url, status } = {}) {
+  const wrapped = new Error(describeFetchError(error, { phase, url, status }), { cause: error });
+  wrapped.phase = phase;
+  wrapped.url = urlHostPath(url);
+  if (status != null) wrapped.httpStatus = status;
+  return wrapped;
+}
+
+function networkErrorCode(error) {
+  let cur = error;
+  for (let depth = 0; cur && depth < 4; depth++, cur = cur.cause) {
+    if (typeof cur.code === 'string' && cur.code) return cur.code;
+  }
+  return error?.cause?.name || error?.name || 'network_error';
+}
+
+function isRetriableNetworkError(error) {
+  if (!error) return false;
+  if (typeof error.status === 'number') return false;
+
+  let sawFetchFailed = false;
+  let cur = error;
+  for (let depth = 0; cur && depth < 4; depth++, cur = cur.cause) {
+    if (typeof cur.status === 'number') return false;
+    if (cur.name === 'TimeoutError' || cur.name === 'AbortError') return false;
+    if (typeof cur.code === 'string' && cur.code) {
+      if (isRetriableCode(cur.code)) return true;
+      if (cur.code === 'UND_ERR_ABORTED') return false;
+    }
+    if (cur.name === 'TypeError' && typeof cur.message === 'string' && cur.message.includes('fetch failed')) {
+      sawFetchFailed = true;
+    }
+  }
+  return sawFetchFailed;
+}
+
+async function withNetworkRetry({
+  fn, phase, deadline, sleep, now, log, maxRetries = NETWORK_RETRY_MAX, baseDelayMs = NETWORK_RETRY_BASE_MS,
+}) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fn(attempt);
+    } catch (error) {
+      if (attempt >= maxRetries || !isRetriableNetworkError(error)) throw error;
+      if (deadline !== undefined && now() >= deadline) throw error;
+      const delay = baseDelayMs * (2 ** attempt);
+      const waitMs = deadline !== undefined ? Math.min(delay, Math.max(0, deadline - now())) : delay;
+      if (deadline !== undefined && waitMs <= 0) throw error;
+      log.info(`retrying ${phase} after ${networkErrorCode(error)} (attempt ${attempt + 1})`);
+      await sleep(waitMs);
+    }
+  }
+}
+
 ;// CONCATENATED MODULE: ./src/driftverk.js
 // Minimal client for the Driftverk control-plane API.
+
 
 
 class DriftverkError extends Error {
@@ -37641,18 +37755,25 @@ class DriftverkError extends Error {
 function createClient({ apiUrl, apiKey, fetch, requestTimeoutMs = 30_000 }) {
   const origin = new URL(apiUrl).origin;
 
-  async function request(method, path, { body, idempotencyKey } = {}) {
+  async function request(method, path, { body, idempotencyKey, phase } = {}) {
     const headers = { Authorization: `Bearer ${apiKey}`, Accept: 'application/json' };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey;
-    const response = await fetch(origin + path, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-      redirect: 'error',
-      signal: AbortSignal.timeout(requestTimeoutMs),
-    });
-    const text = await response.text();
+    const url = origin + path;
+    let response;
+    let text;
+    try {
+      response = await fetch(url, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        redirect: 'error',
+        signal: AbortSignal.timeout(requestTimeoutMs),
+      });
+      text = await response.text();
+    } catch (error) {
+      throw wrapFetchError(error, { phase, url, status: response?.status });
+    }
     let json = null;
     try { json = text ? JSON.parse(text) : null; } catch { json = null; }
     return { status: response.status, ok: response.ok, json };
@@ -37671,12 +37792,12 @@ function apiError(action, response) {
 }
 
 // Lists all environments, following next_cursor when the API paginates.
-async function listEnvironments(client) {
+async function listEnvironments(client, { phase } = {}) {
   const environments = [];
   let cursor = '';
   for (let page = 0; page < 100; page++) {
     const path = '/v1/environments' + (cursor ? `?cursor=${encodeURIComponent(cursor)}` : '');
-    const response = await client.request('GET', path);
+    const response = await client.request('GET', path, { phase });
     if (!response.ok) throw apiError('Listing environments', response);
     environments.push(...(response.json?.data ?? []));
     cursor = response.json?.next_cursor;
@@ -37686,8 +37807,8 @@ async function listEnvironments(client) {
 }
 
 // Returns the live environment claimed with this key for this project setup, or null.
-async function findPreviewEnvironment(client, { key, projectSetup }) {
-  const matches = (await listEnvironments(client)).filter(env =>
+async function findPreviewEnvironment(client, { key, projectSetup, phase }) {
+  const matches = (await listEnvironments(client, { phase })).filter(env =>
     env.preview_claim_key === key && env.preview_template_id === projectSetup && env.state !== 'deleted');
   if (matches.length > 1) {
     throw new DriftverkError(`Found ${matches.length} environments for preview ${key}; expected at most one`);
@@ -37695,8 +37816,8 @@ async function findPreviewEnvironment(client, { key, projectSetup }) {
   return matches[0] ?? null;
 }
 
-async function getEnvironment(client, id) {
-  const response = await client.request('GET', `/v1/environments/${encodeURIComponent(id)}`);
+async function getEnvironment(client, id, { phase } = {}) {
+  const response = await client.request('GET', `/v1/environments/${encodeURIComponent(id)}`, { phase });
   if (!response.ok) throw apiError('Reading environment', response);
   return response.json?.data ?? {};
 }
@@ -37761,6 +37882,7 @@ function environmentPublicLinks(claim, env) {
 
 
 
+
 const MAX_COMMAND_LENGTH = 8_000;
 const MAX_REPO_DIR_LENGTH = 1_000;
 const EXECUTION_POLL_INTERVAL_MS = 2_000;
@@ -37821,7 +37943,7 @@ async function fetchExecutionOutputTail({ client, executionId, log, secrets = []
     let after = '0';
     for (let page = 0; page < MAX_OUTPUT_PAGES; page++) {
       const path = `/v1/executions/${encodeURIComponent(executionId)}/output?after=${encodeURIComponent(after)}`;
-      const response = await client.request('GET', path);
+      const response = await client.request('GET', path, { phase: 'execution-poll' });
       if (!response.ok) {
         log.warning(`Could not read command output: ${redact(apiError('Reading execution output', response).message, secrets)}`);
         break;
@@ -37865,17 +37987,31 @@ async function runExecution({
   }
 
   const execPath = `/v1/environments/${encodeURIComponent(environmentId)}/executions`;
+  log.info('phase: execution-create');
   let response;
   for (;;) {
     const remainingMs = deadline - now();
     if (remainingMs <= 0) {
       throw new DriftverkError('Preview command timed out before starting', { environmentId });
     }
-    const timeoutSeconds = Math.max(1, Math.min(3_600, Math.ceil(remainingMs / 1_000)));
-    const body = { command: script, cwd, timeout_seconds: timeoutSeconds };
-    if (sequence != null) body.preview_sequence = sequence;
 
-    response = await client.request('POST', execPath, { body, idempotencyKey });
+    response = await withNetworkRetry({
+      phase: 'execution-create',
+      deadline,
+      sleep,
+      now,
+      log,
+      fn: () => {
+        const currentRemainingMs = deadline - now();
+        if (currentRemainingMs <= 0) {
+          throw new DriftverkError('Preview command timed out before starting', { environmentId });
+        }
+        const timeoutSeconds = Math.max(1, Math.min(3_600, Math.ceil(currentRemainingMs / 1_000)));
+        const body = { command: script, cwd, timeout_seconds: timeoutSeconds };
+        if (sequence != null) body.preview_sequence = sequence;
+        return client.request('POST', execPath, { body, idempotencyKey, phase: 'execution-create' });
+      },
+    });
     const code = response.json?.error?.code;
     if (response.status === 409 && code === 'preview_superseded') {
       throw new DriftverkError(
@@ -37906,8 +38042,16 @@ async function runExecution({
   log.info(`Started preview command execution ${executionId}`);
 
   const pollPath = `/v1/executions/${encodeURIComponent(executionId)}`;
+  log.info('phase: execution-poll');
   for (;;) {
-    const poll = await client.request('GET', pollPath);
+    const poll = await withNetworkRetry({
+      phase: 'execution-poll',
+      deadline,
+      sleep,
+      now,
+      log,
+      fn: () => client.request('GET', pollPath, { phase: 'execution-poll' }),
+    });
     if (!poll.ok) {
       const err = apiError('Reading execution', poll);
       err.environmentId = environmentId;
@@ -37969,6 +38113,7 @@ async function runExecution({
 ;// CONCATENATED MODULE: ./src/artifact.js
 // Resolves a short-lived GitHub Actions artifact download URL for the command step.
 
+
 const DEFAULT_ARTIFACT_ENV = 'PREVIEW_CLIENT_ARTIFACT_URL';
 const ARTIFACT_ID_RE = /^[1-9][0-9]*$/;
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -37989,21 +38134,29 @@ function parseArtifactConfig({ artifactId, artifactName, artifactEnv } = {}) {
   return { id, name: id ? '' : name, envName };
 }
 
-async function findRunArtifactId({ apiUrl, owner, repo, runId, name, githubToken, fetch }) {
+async function findRunArtifactId({ apiUrl, owner, repo, runId, name, githubToken, fetch, log }) {
   const base = apiUrl.replace(/\/+$/, '');
+  log?.info('phase: artifact-list');
   const matches = [];
   let seen = 0;
   for (let page = 1; page <= MAX_ARTIFACT_PAGES; page++) {
     const url = `${base}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${encodeURIComponent(runId)}/artifacts?per_page=100&page=${page}`;
-    const response = await fetch(url, {
-      method: 'GET',
-      headers: { Authorization: `Bearer ${githubToken}`, Accept: 'application/vnd.github+json' },
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    });
-    if (!response.ok) {
-      throw new Error(`Listing workflow run artifacts failed: HTTP ${response.status}`);
+    let response;
+    let text;
+    try {
+      response = await fetch(url, {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${githubToken}`, Accept: 'application/vnd.github+json' },
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
+      if (!response.ok) {
+        throw new Error(`Listing workflow run artifacts failed: HTTP ${response.status}`);
+      }
+      text = await response.text();
+    } catch (error) {
+      if (response && !response.ok) throw error;
+      throw wrapFetchError(error, { phase: 'artifact-list', url, status: response?.status });
     }
-    const text = await response.text();
     const json = text ? JSON.parse(text) : {};
     const items = Array.isArray(json?.artifacts) ? json.artifacts : [];
     for (const item of items) {
@@ -38028,22 +38181,31 @@ async function findRunArtifactId({ apiUrl, owner, repo, runId, name, githubToken
 }
 
 async function resolveArtifactUrl({
-  config, apiUrl, owner, repo, runId, githubToken, fetch, setSecret, secrets,
+  config, apiUrl, owner, repo, runId, githubToken, fetch, setSecret, secrets, log,
 }) {
   const base = (apiUrl || 'https://api.github.com').replace(/\/+$/, '');
   const id = config.id || await findRunArtifactId({
-    apiUrl: base, owner, repo, runId, name: config.name, githubToken, fetch,
+    apiUrl: base, owner, repo, runId, name: config.name, githubToken, fetch, log,
   });
 
-  const download = await fetch(
-    `${base}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/artifacts/${encodeURIComponent(id)}/zip`,
-    {
+  log?.info('phase: artifact-lookup');
+  const zipUrl = `${base}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/artifacts/${encodeURIComponent(id)}/zip`;
+  let download;
+  try {
+    download = await fetch(zipUrl, {
       method: 'GET',
       headers: { Authorization: `Bearer ${githubToken}`, Accept: 'application/vnd.github+json' },
       redirect: 'manual',
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    },
-  );
+    });
+  } catch (error) {
+    throw wrapFetchError(error, { phase: 'artifact-lookup', url: zipUrl });
+  }
+  if (download.type === 'opaqueredirect' || download.status === 0) {
+    throw new Error(
+      `artifact-lookup (${urlHostPath(zipUrl)}): redirect Location header is unreadable (response type: ${download.type || 'unknown'}, HTTP ${download.status})`,
+    );
+  }
   const artifactURL = download.headers?.get?.('location');
   if (download.status !== 302 || !artifactURL?.startsWith('https://')) {
     throw new Error(`Artifact download URL unavailable: HTTP ${download.status}`);
@@ -38061,7 +38223,9 @@ async function resolveArtifactUrl({
 
 
 
+
 const POLL_INTERVAL_MS = 2_000;
+const WAIT_PROGRESS_LOG_INTERVAL_MS = 30_000;
 const CLEANUP_PENDING_RETRIES = 12;
 const CLEANUP_PENDING_DELAY_MS = 5_000;
 const FAILED_STATES = new Set(['failed', 'degraded', 'deleted']);
@@ -38121,9 +38285,17 @@ async function claimAndWait({
   if (sequence != null) claimBody.sequence = sequence;
   if (revision) claimBody.revision = revision;
 
+  log.info('phase: claim');
   let response;
   for (let attempt = 1; ; attempt++) {
-    response = await client.request('POST', claimPath, { body: claimBody, idempotencyKey });
+    response = await withNetworkRetry({
+      phase: 'claim',
+      deadline,
+      sleep,
+      now,
+      log,
+      fn: () => client.request('POST', claimPath, { body: claimBody, idempotencyKey, phase: 'claim' }),
+    });
     const code = response.json?.error?.code;
     if (response.status === 409 && code === 'preview_cleanup_pending' && attempt < CLEANUP_PENDING_RETRIES) {
       log.info(`Previous preview is still being deleted; retrying claim (attempt ${attempt + 1}/${CLEANUP_PENDING_RETRIES})`);
@@ -38159,11 +38331,20 @@ async function claimAndWait({
   if (!environmentId) throw new DriftverkError('Claim response did not include environment_id');
   log.info(`Claimed environment ${environmentId} (source: ${claim.source ?? 'unknown'})`);
 
+  log.info('phase: wait-poll');
   let lastEnv = null;
+  let lastProgressLog = now();
   for (;;) {
     let env;
     try {
-      env = await getEnvironment(client, environmentId);
+      env = await withNetworkRetry({
+        phase: 'wait-poll',
+        deadline,
+        sleep,
+        now,
+        log,
+        fn: () => getEnvironment(client, environmentId, { phase: 'wait-poll' }),
+      });
     } catch (error) {
       error.environmentId = environmentId;
       const details = await readEnvironmentDetails({ client, environmentId, fallbackEnv: lastEnv, log, secrets });
@@ -38173,6 +38354,7 @@ async function claimAndWait({
     lastEnv = env;
 
     if (env.state === 'running' && !env.active_operation) {
+      log.info('phase: wait-poll done, state=running');
       const links = environmentPublicLinks(claim, env);
       const url = safeUrl(claim.preview_url) || environmentPublicUrl(env) || links[0]?.url || '';
       return { environmentId, url, links, environment: env, deadline };
@@ -38189,18 +38371,23 @@ async function claimAndWait({
         { environmentId, environment: env },
       );
     }
+    if (now() - lastProgressLog >= WAIT_PROGRESS_LOG_INTERVAL_MS) {
+      log.info(`phase: wait-poll (state=${env.state ?? 'unknown'}, active_operation=${env.active_operation || 'none'})`);
+      lastProgressLog = now();
+    }
     await sleep(POLL_INTERVAL_MS);
   }
 }
 
 async function cleanup({ client, key, projectSetup, idempotencyKey, log, secrets = [] }) {
-  const env = await findPreviewEnvironment(client, { key, projectSetup });
+  log.info('phase: cleanup');
+  const env = await findPreviewEnvironment(client, { key, projectSetup, phase: 'cleanup' });
   if (!env) {
     log.info(`No preview environment found for ${key}; nothing to delete`);
     return { environmentId: '', deleted: false };
   }
   const environmentId = env.id ?? env.environment_id;
-  const response = await client.request('DELETE', `/v1/environments/${encodeURIComponent(environmentId)}`, { idempotencyKey });
+  const response = await client.request('DELETE', `/v1/environments/${encodeURIComponent(environmentId)}`, { idempotencyKey, phase: 'cleanup' });
   if (response.status === 404) {
     log.info(`Environment ${environmentId} is already gone`);
     return { environmentId, deleted: false };
@@ -38322,6 +38509,7 @@ async function run({ inputs, context, octokit, fetch, sleep, now, log, setSecret
               fetch,
               setSecret,
               secrets,
+              log,
             });
             finalScript = prepareUpdateCommand({
               command: String(rawCommand),
