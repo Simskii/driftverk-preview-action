@@ -1,0 +1,38 @@
+name: Driftverk PR Preview
+description: Claim a Driftverk prepared preview for a pull request, wait until it is running, and delete it when the pull request closes.
+author: Driftverk
+branding:
+  icon: package
+  color: blue
+
+inputs:
+  api-key:
+    description: Driftverk preview automation API key. Store it as a secret. Cleanup needs the delete scope.
+    required: true
+  project-setup:
+    description: Driftverk project setup ID to claim the prepared preview from.
+    required: true
+  api-url:
+    description: Driftverk control-plane origin, for example https://app.driftverk.com (an origin only, no trailing path).
+    required: false
+    default: https://app.driftverk.com
+  timeout:
+    description: How long to wait for the preview to be running, in minutes. A plain number means minutes (12 = 12 minutes); "12m" is also accepted.
+    required: false
+    default: "12"
+  github-token:
+    description: Token used to read the pull request and write the sticky comment. Needs pull-requests write permission.
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  url:
+    description: Public preview URL when available. Empty when the environment has no public port URL, and after cleanup.
+  environment-id:
+    description: Driftverk environment ID.
+  error:
+    description: Redacted error message on failure. Empty on success.
+
+runs:
+  using: node20
+  main: dist/index.js
