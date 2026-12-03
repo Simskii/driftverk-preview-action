@@ -1,4 +1,5 @@
 // Minimal client for the Driftverk control-plane API.
+import { safeUrl } from './comment.js';
 
 export class DriftverkError extends Error {
   constructor(message, { status, code, environmentId } = {}) {
@@ -90,8 +91,40 @@ export function environmentDetails(env) {
 // Only ports in public_ports are public; an unlisted preview_port requires a signed grant.
 export function environmentPublicUrl(env) {
   if (!Array.isArray(env?.preview_urls) || !Array.isArray(env?.public_ports)) return '';
-  const publicPorts = new Set(env.public_ports);
-  const publicUrls = env.preview_urls.filter(entry => entry?.url && publicPorts.has(entry.port));
-  const main = env.preview_port != null ? publicUrls.find(entry => entry.port === env.preview_port) : null;
+  const publicPorts = new Set(env.public_ports.map(Number));
+  const publicUrls = env.preview_urls
+    .map(entry => ({ port: Number(entry?.port), url: safeUrl(entry?.url) }))
+    .filter(entry => entry.url && publicPorts.has(entry.port));
+  const main = env.preview_port != null ? publicUrls.find(entry => entry.port === Number(env.preview_port)) : null;
   return main?.url ?? publicUrls[0]?.url ?? '';
+}
+
+// Public { port, url } entries from the claim map and/or GET environment array.
+export function environmentPublicLinks(claim, env) {
+  const byPort = new Map();
+  const hasPublicPorts = Array.isArray(env?.public_ports);
+  const publicPorts = hasPublicPorts ? new Set(env.public_ports.map(Number)) : null;
+
+  if (Array.isArray(env?.preview_urls) && hasPublicPorts) {
+    for (const entry of env.preview_urls) {
+      const port = Number(entry?.port);
+      if (!Number.isInteger(port) || port <= 0 || !publicPorts.has(port)) continue;
+      const url = safeUrl(entry?.url);
+      if (url) byPort.set(port, url);
+    }
+  }
+
+  if (claim?.preview_urls && typeof claim.preview_urls === 'object' && !Array.isArray(claim.preview_urls)) {
+    for (const [rawPort, rawUrl] of Object.entries(claim.preview_urls)) {
+      const port = Number(rawPort);
+      if (!Number.isInteger(port) || port <= 0) continue;
+      if (hasPublicPorts && !publicPorts.has(port)) continue;
+      const url = safeUrl(rawUrl);
+      if (url && !byPort.has(port)) byPort.set(port, url);
+    }
+  }
+
+  return [...byPort.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([port, url]) => ({ port, url }));
 }

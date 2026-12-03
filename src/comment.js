@@ -13,13 +13,85 @@ export function safeUrl(value) {
   }
 }
 
-export function commentBody(result, runUrl) {
-  const lines = [MARKER];
+export function normalizeMarker(value) {
+  const marker = String(value ?? '').trim();
+  if (!marker) return MARKER;
+  if (/[\r\n]/.test(marker)) throw new Error('comment-marker must be a single line');
+  return marker;
+}
+
+export function parsePortLabels(value) {
+  const labels = new Map();
+  if (!value) return labels;
+  if (value instanceof Map) return new Map(value);
+  for (const raw of String(value).split(/[,\n]/)) {
+    const entry = raw.trim();
+    if (!entry) continue;
+    const eq = entry.indexOf('=');
+    if (eq === -1) throw new Error(`Invalid port-labels entry "${entry}": use port=Label`);
+    const portStr = entry.slice(0, eq).trim();
+    const label = entry.slice(eq + 1).trim();
+    if (!/^[1-9][0-9]*$/.test(portStr) || !label) {
+      throw new Error(`Invalid port-labels entry "${entry}": use port=Label`);
+    }
+    labels.set(Number(portStr), label);
+  }
+  return labels;
+}
+
+export function formatPortLinks(links = [], portLabels = new Map()) {
+  const labels = portLabels instanceof Map ? portLabels : parsePortLabels(portLabels);
+  const lines = [];
+  for (const entry of links) {
+    const url = safeUrl(entry?.url);
+    if (!url) continue;
+    const port = Number(entry.port);
+    const label = labels.get(port) ?? String(entry.port);
+    lines.push(`- ${label}: ${url}`);
+  }
+  return lines.join('\n');
+}
+
+function firstLine(body) {
+  if (typeof body !== 'string') return '';
+  const nl = body.indexOf('\n');
+  return (nl === -1 ? body : body.slice(0, nl)).trim();
+}
+
+export function commentBody(result, runUrl, options = {}) {
+  const marker = normalizeMarker(options.marker);
+  const url = safeUrl(result.url);
+  const linksText = formatPortLinks(options.links, options.portLabels);
+  const sha = typeof options.sha === 'string' ? options.sha.trim() : '';
+  const sha7 = sha ? sha.slice(0, 7) : '';
+
+  if (options.template && String(options.template).trim() !== '') {
+    const values = {
+      status: result.outcome ?? '',
+      url,
+      links: linksText,
+      error: result.error ?? '',
+      'run-url': safeUrl(runUrl),
+      sha,
+    };
+    const rendered = String(options.template).replace(
+      /\{(status|url|links|error|run-url|sha)\}/g,
+      (_, key) => values[key],
+    );
+    return `${marker}\n${rendered}`;
+  }
+
+  const lines = [marker];
   switch (result.outcome) {
     case 'ready': {
       lines.push('**Driftverk preview:** ready');
-      const url = safeUrl(result.url);
-      lines.push('', url ? `Preview: ${url}` : 'The environment is running. It has no public preview URL.');
+      if (url) {
+        lines.push('', `Preview: ${url}`);
+        if (linksText) lines.push(linksText);
+      } else {
+        lines.push('', 'The environment is running. It has no public preview URL.');
+      }
+      if (sha7) lines.push('', `Commit: ${sha7}`);
       break;
     }
     case 'deleted':
@@ -30,6 +102,7 @@ export function commentBody(result, runUrl) {
       break;
     default: {
       lines.push(`**Driftverk preview:** failed: ${result.error}`);
+      if (sha7) lines.push('', `Commit: ${sha7}`);
       const link = safeUrl(runUrl);
       if (link) lines.push('', `[Workflow run](${link})`);
     }
@@ -37,11 +110,12 @@ export function commentBody(result, runUrl) {
   return lines.join('\n');
 }
 
-export async function upsertComment(octokit, { owner, repo, issueNumber, body }) {
+export async function upsertComment(octokit, { owner, repo, issueNumber, body, marker = MARKER }) {
+  const target = normalizeMarker(marker);
   const comments = await octokit.paginate(octokit.rest.issues.listComments, {
     owner, repo, issue_number: issueNumber, per_page: 100,
   });
-  const existing = comments.find(comment => comment.body?.startsWith(MARKER));
+  const existing = comments.find(comment => firstLine(comment.body) === target);
   if (existing) {
     await octokit.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
   } else {

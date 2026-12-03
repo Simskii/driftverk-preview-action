@@ -37431,8 +37431,135 @@ function redact(value, secrets = []) {
     .slice(0, 240);
 }
 
+;// CONCATENATED MODULE: ./src/comment.js
+// Sticky pull request comment, identified by a hidden marker on its first line.
+const MARKER = '<!-- driftverk-preview -->';
+
+// Only plain https URLs without credentials are safe to post.
+function safeUrl(value) {
+  if (typeof value !== 'string' || !value || /[<>\s]/.test(value)) return '';
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' || url.username || url.password) return '';
+    return url.href;
+  } catch {
+    return '';
+  }
+}
+
+function normalizeMarker(value) {
+  const marker = String(value ?? '').trim();
+  if (!marker) return MARKER;
+  if (/[\r\n]/.test(marker)) throw new Error('comment-marker must be a single line');
+  return marker;
+}
+
+function parsePortLabels(value) {
+  const labels = new Map();
+  if (!value) return labels;
+  if (value instanceof Map) return new Map(value);
+  for (const raw of String(value).split(/[,\n]/)) {
+    const entry = raw.trim();
+    if (!entry) continue;
+    const eq = entry.indexOf('=');
+    if (eq === -1) throw new Error(`Invalid port-labels entry "${entry}": use port=Label`);
+    const portStr = entry.slice(0, eq).trim();
+    const label = entry.slice(eq + 1).trim();
+    if (!/^[1-9][0-9]*$/.test(portStr) || !label) {
+      throw new Error(`Invalid port-labels entry "${entry}": use port=Label`);
+    }
+    labels.set(Number(portStr), label);
+  }
+  return labels;
+}
+
+function formatPortLinks(links = [], portLabels = new Map()) {
+  const labels = portLabels instanceof Map ? portLabels : parsePortLabels(portLabels);
+  const lines = [];
+  for (const entry of links) {
+    const url = safeUrl(entry?.url);
+    if (!url) continue;
+    const port = Number(entry.port);
+    const label = labels.get(port) ?? String(entry.port);
+    lines.push(`- ${label}: ${url}`);
+  }
+  return lines.join('\n');
+}
+
+function firstLine(body) {
+  if (typeof body !== 'string') return '';
+  const nl = body.indexOf('\n');
+  return (nl === -1 ? body : body.slice(0, nl)).trim();
+}
+
+function commentBody(result, runUrl, options = {}) {
+  const marker = normalizeMarker(options.marker);
+  const url = safeUrl(result.url);
+  const linksText = formatPortLinks(options.links, options.portLabels);
+  const sha = typeof options.sha === 'string' ? options.sha.trim() : '';
+  const sha7 = sha ? sha.slice(0, 7) : '';
+
+  if (options.template && String(options.template).trim() !== '') {
+    const values = {
+      status: result.outcome ?? '',
+      url,
+      links: linksText,
+      error: result.error ?? '',
+      'run-url': safeUrl(runUrl),
+      sha,
+    };
+    const rendered = String(options.template).replace(
+      /\{(status|url|links|error|run-url|sha)\}/g,
+      (_, key) => values[key],
+    );
+    return `${marker}\n${rendered}`;
+  }
+
+  const lines = [marker];
+  switch (result.outcome) {
+    case 'ready': {
+      lines.push('**Driftverk preview:** ready');
+      if (url) {
+        lines.push('', `Preview: ${url}`);
+        if (linksText) lines.push(linksText);
+      } else {
+        lines.push('', 'The environment is running. It has no public preview URL.');
+      }
+      if (sha7) lines.push('', `Commit: ${sha7}`);
+      break;
+    }
+    case 'deleted':
+      lines.push('**Driftverk preview:** deleted (PR closed)');
+      break;
+    case 'absent':
+      lines.push('**Driftverk preview:** no preview to delete (PR closed)');
+      break;
+    default: {
+      lines.push(`**Driftverk preview:** failed: ${result.error}`);
+      if (sha7) lines.push('', `Commit: ${sha7}`);
+      const link = safeUrl(runUrl);
+      if (link) lines.push('', `[Workflow run](${link})`);
+    }
+  }
+  return lines.join('\n');
+}
+
+async function upsertComment(octokit, { owner, repo, issueNumber, body, marker = MARKER }) {
+  const target = normalizeMarker(marker);
+  const comments = await octokit.paginate(octokit.rest.issues.listComments, {
+    owner, repo, issue_number: issueNumber, per_page: 100,
+  });
+  const existing = comments.find(comment => firstLine(comment.body) === target);
+  if (existing) {
+    await octokit.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+  } else {
+    await octokit.rest.issues.createComment({ owner, repo, issue_number: issueNumber, body });
+  }
+}
+
 ;// CONCATENATED MODULE: ./src/driftverk.js
 // Minimal client for the Driftverk control-plane API.
+
 
 class DriftverkError extends Error {
   constructor(message, { status, code, environmentId } = {}) {
@@ -37524,66 +37651,248 @@ function environmentDetails(env) {
 // Only ports in public_ports are public; an unlisted preview_port requires a signed grant.
 function environmentPublicUrl(env) {
   if (!Array.isArray(env?.preview_urls) || !Array.isArray(env?.public_ports)) return '';
-  const publicPorts = new Set(env.public_ports);
-  const publicUrls = env.preview_urls.filter(entry => entry?.url && publicPorts.has(entry.port));
-  const main = env.preview_port != null ? publicUrls.find(entry => entry.port === env.preview_port) : null;
+  const publicPorts = new Set(env.public_ports.map(Number));
+  const publicUrls = env.preview_urls
+    .map(entry => ({ port: Number(entry?.port), url: safeUrl(entry?.url) }))
+    .filter(entry => entry.url && publicPorts.has(entry.port));
+  const main = env.preview_port != null ? publicUrls.find(entry => entry.port === Number(env.preview_port)) : null;
   return main?.url ?? publicUrls[0]?.url ?? '';
 }
 
-;// CONCATENATED MODULE: ./src/comment.js
-// Sticky pull request comment, identified by a hidden marker on its first line.
-const MARKER = '<!-- driftverk-preview -->';
+// Public { port, url } entries from the claim map and/or GET environment array.
+function environmentPublicLinks(claim, env) {
+  const byPort = new Map();
+  const hasPublicPorts = Array.isArray(env?.public_ports);
+  const publicPorts = hasPublicPorts ? new Set(env.public_ports.map(Number)) : null;
 
-// Only plain https URLs without credentials are safe to post.
-function safeUrl(value) {
-  if (typeof value !== 'string' || !value || /[<>\s]/.test(value)) return '';
+  if (Array.isArray(env?.preview_urls) && hasPublicPorts) {
+    for (const entry of env.preview_urls) {
+      const port = Number(entry?.port);
+      if (!Number.isInteger(port) || port <= 0 || !publicPorts.has(port)) continue;
+      const url = safeUrl(entry?.url);
+      if (url) byPort.set(port, url);
+    }
+  }
+
+  if (claim?.preview_urls && typeof claim.preview_urls === 'object' && !Array.isArray(claim.preview_urls)) {
+    for (const [rawPort, rawUrl] of Object.entries(claim.preview_urls)) {
+      const port = Number(rawPort);
+      if (!Number.isInteger(port) || port <= 0) continue;
+      if (hasPublicPorts && !publicPorts.has(port)) continue;
+      const url = safeUrl(rawUrl);
+      if (url && !byPort.has(port)) byPort.set(port, url);
+    }
+  }
+
+  return [...byPort.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([port, url]) => ({ port, url }));
+}
+
+;// CONCATENATED MODULE: ./src/execution.js
+// In-environment update command execution, mirroring Driftverk CLI `preview up`.
+
+
+
+const MAX_COMMAND_LENGTH = 8_000;
+const MAX_REPO_DIR_LENGTH = 1_000;
+const EXECUTION_POLL_INTERVAL_MS = 2_000;
+const MAX_OUTPUT_PAGES = 5;
+const OUTPUT_PAGE_SIZE = 100;
+const OUTPUT_TAIL_LINES = 10;
+const FULL_SHA_RE = /^([0-9a-f]{40}|[0-9a-f]{64})$/;
+
+function shellLiteral(value) {
+  return `'${String(value).replaceAll("'", "'\"'\"'")}'`;
+}
+
+// Mirrors Driftverk CLI previewUpdateCommand(ref, command).
+function buildUpdateCommand(ref, command) {
+  const verify = FULL_SHA_RE.test(ref)
+    ? '{ test "$(git rev-parse HEAD)" = "$DRIFTVERK_REF" || { echo "checked out $(git rev-parse HEAD), expected $DRIFTVERK_REF" >&2; false; }; } && '
+    : '';
+  return `export DRIFTVERK_REF=${shellLiteral(ref)}\ngit fetch --depth 1 origin "$DRIFTVERK_REF" && git checkout --detach FETCH_HEAD && ${verify}sh -c ${shellLiteral(command)}`;
+}
+
+function validateRepoDir(repoDir) {
+  if (!repoDir) return '';
+  if (!repoDir.startsWith('/') || repoDir.length > MAX_REPO_DIR_LENGTH || repoDir.includes('\0')) {
+    throw new Error('repo-dir must be an absolute path starting with / (at most 1000 characters)');
+  }
+  return repoDir;
+}
+
+function prepareUpdateCommand({ command, headSha, repoDir }) {
+  validateRepoDir(repoDir);
+  if (!headSha || !FULL_SHA_RE.test(headSha)) {
+    throw new Error('Pull request head SHA is missing or invalid');
+  }
+  if (command.includes('\0')) {
+    throw new Error('command must not contain NUL characters');
+  }
+  const script = buildUpdateCommand(headSha, command);
+  if (script.length > MAX_COMMAND_LENGTH) {
+    throw new Error(`Update command exceeds the ${MAX_COMMAND_LENGTH} character limit (${script.length} characters)`);
+  }
+  return script;
+}
+
+// Reads up to MAX_OUTPUT_PAGES pages of execution output and returns the last ~10 lines, redacted.
+// Never throws and never logs or returns raw unredacted output.
+async function fetchExecutionOutputTail({ client, executionId, log, secrets = [] }) {
   try {
-    const url = new URL(value);
-    if (url.protocol !== 'https:' || url.username || url.password) return '';
-    return url.href;
-  } catch {
-    return '';
+    let raw = '';
+    let after = '0';
+    for (let page = 0; page < MAX_OUTPUT_PAGES; page++) {
+      const path = `/v1/executions/${encodeURIComponent(executionId)}/output?after=${encodeURIComponent(after)}`;
+      const response = await client.request('GET', path);
+      if (!response.ok) {
+        log.warning(`Could not read command output: ${redact(apiError('Reading execution output', response).message, secrets)}`);
+        break;
+      }
+      const chunks = Array.isArray(response.json?.data) ? response.json.data : [];
+      if (chunks.length === 0) break;
+      for (const chunk of chunks) {
+        if (typeof chunk?.data !== 'string') continue;
+        if (chunk.stream && chunk.stream !== 'stdout' && chunk.stream !== 'stderr') continue;
+        raw += Buffer.from(chunk.data, 'base64').toString('utf8');
+      }
+      if (chunks.length < OUTPUT_PAGE_SIZE) break;
+      const nextAfter = chunks[chunks.length - 1]?.sequence;
+      if (nextAfter == null || String(nextAfter) === after) break;
+      after = String(nextAfter);
+    }
+    const lines = raw.split(/\r?\n/);
+    while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+    return lines
+      .slice(-OUTPUT_TAIL_LINES)
+      .map(line => redact(line, secrets))
+      .filter(Boolean);
+  } catch (error) {
+    log.warning(`Could not read command output: ${redact(error?.message ?? error, secrets)}`);
+    return [];
   }
 }
 
-function commentBody(result, runUrl) {
-  const lines = [MARKER];
-  switch (result.outcome) {
-    case 'ready': {
-      lines.push('**Driftverk preview:** ready');
-      const url = safeUrl(result.url);
-      lines.push('', url ? `Preview: ${url}` : 'The environment is running. It has no public preview URL.');
-      break;
-    }
-    case 'deleted':
-      lines.push('**Driftverk preview:** deleted (PR closed)');
-      break;
-    case 'absent':
-      lines.push('**Driftverk preview:** no preview to delete (PR closed)');
-      break;
-    default: {
-      lines.push(`**Driftverk preview:** failed: ${result.error}`);
-      const link = safeUrl(runUrl);
-      if (link) lines.push('', `[Workflow run](${link})`);
-    }
+async function runExecution({
+  client, environmentId, environment, script, repoDir, sequence, idempotencyKey,
+  deadline, sleep, now, log, secrets = [],
+}) {
+  const cwd = repoDir || environment?.workspace_path || '';
+  if (!cwd || !cwd.startsWith('/') || cwd.length > MAX_REPO_DIR_LENGTH || cwd.includes('\0')) {
+    throw new DriftverkError(
+      repoDir
+        ? 'repo-dir must be an absolute path starting with / (at most 1000 characters)'
+        : 'Environment has no valid workspace_path; provide the repo-dir input',
+      { environmentId },
+    );
   }
-  return lines.join('\n');
-}
 
-async function upsertComment(octokit, { owner, repo, issueNumber, body }) {
-  const comments = await octokit.paginate(octokit.rest.issues.listComments, {
-    owner, repo, issue_number: issueNumber, per_page: 100,
-  });
-  const existing = comments.find(comment => comment.body?.startsWith(MARKER));
-  if (existing) {
-    await octokit.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
-  } else {
-    await octokit.rest.issues.createComment({ owner, repo, issue_number: issueNumber, body });
+  const execPath = `/v1/environments/${encodeURIComponent(environmentId)}/executions`;
+  let response;
+  for (;;) {
+    const remainingMs = deadline - now();
+    if (remainingMs <= 0) {
+      throw new DriftverkError('Preview command timed out before starting', { environmentId });
+    }
+    const timeoutSeconds = Math.max(1, Math.min(3_600, Math.ceil(remainingMs / 1_000)));
+    const body = { command: script, cwd, timeout_seconds: timeoutSeconds };
+    if (sequence != null) body.preview_sequence = sequence;
+
+    response = await client.request('POST', execPath, { body, idempotencyKey });
+    const code = response.json?.error?.code;
+    if (response.status === 409 && code === 'preview_superseded') {
+      throw new DriftverkError(
+        response.json.error.message || 'A newer preview run has already claimed this preview',
+        { status: 409, code: 'preview_superseded', environmentId },
+      );
+    }
+    if (response.status === 409 && code === 'execution_active') {
+      if (now() >= deadline) {
+        throw new DriftverkError('Preview command timed out waiting for an active execution', { environmentId });
+      }
+      log.info('Another execution is active in this environment; retrying');
+      await sleep(Math.min(EXECUTION_POLL_INTERVAL_MS, Math.max(0, deadline - now())));
+      continue;
+    }
+    if (!response.ok) {
+      const err = apiError('Starting preview command', response);
+      err.environmentId = environmentId;
+      throw err;
+    }
+    break;
+  }
+
+  const executionId = response.json?.data?.id;
+  if (!executionId) {
+    throw new DriftverkError('Execution response did not include id', { environmentId });
+  }
+  log.info(`Started preview command execution ${executionId}`);
+
+  const pollPath = `/v1/executions/${encodeURIComponent(executionId)}`;
+  for (;;) {
+    const poll = await client.request('GET', pollPath);
+    if (!poll.ok) {
+      const err = apiError('Reading execution', poll);
+      err.environmentId = environmentId;
+      throw err;
+    }
+    const exec = poll.json?.data ?? {};
+    const status = exec.status;
+    const exitCode = typeof exec.exit_code === 'number' ? exec.exit_code : null;
+
+    if (status === 'succeeded') {
+      if (exitCode === 0) return { executionId };
+      const outputTail = await fetchExecutionOutputTail({ client, executionId, log, secrets });
+      throw Object.assign(
+        new DriftverkError(`Preview command exited with code ${exitCode ?? 'unknown'}`, { environmentId }),
+        { outputTail },
+      );
+    }
+    if (status === 'timed_out') {
+      throw new DriftverkError('Preview command timed out', { environmentId });
+    }
+    if (status === 'cancelled') {
+      if (sequence != null) {
+        try {
+          const currentEnv = await getEnvironment(client, environmentId);
+          if (typeof currentEnv.preview_sequence === 'number' && currentEnv.preview_sequence > sequence) {
+            throw new DriftverkError('Preview run was superseded by a newer run', {
+              status: 409, code: 'preview_superseded', environmentId,
+            });
+          }
+        } catch (checkError) {
+          if (checkError instanceof DriftverkError && checkError.code === 'preview_superseded') throw checkError;
+        }
+      }
+      throw new DriftverkError('Preview command was cancelled', { environmentId });
+    }
+    if (status === 'failed' || status === 'output_limit') {
+      const outputTail = await fetchExecutionOutputTail({ client, executionId, log, secrets });
+      const message = status === 'output_limit'
+        ? 'Preview command exceeded output limit'
+        : exitCode != null && exitCode !== 0
+          ? `Preview command failed with exit code ${exitCode}`
+          : 'Preview command failed';
+      throw Object.assign(new DriftverkError(message, { environmentId }), { outputTail });
+    }
+    if (status === 'lost') {
+      throw new DriftverkError('Preview command was lost', { environmentId });
+    }
+    if (status === 'queued' || status === 'running') {
+      if (now() >= deadline) {
+        throw new DriftverkError('Preview command timed out', { environmentId });
+      }
+      await sleep(EXECUTION_POLL_INTERVAL_MS);
+      continue;
+    }
+    throw new DriftverkError(`Unknown preview command status: ${status ?? 'unknown'}`, { environmentId });
   }
 }
 
 ;// CONCATENATED MODULE: ./src/preview.js
-// Core claim / wait / cleanup flow. Everything external (fetch, time, GitHub) is injected.
+// Core claim / wait / command / cleanup flow. Everything external (fetch, time, GitHub) is injected.
+
 
 
 
@@ -37607,11 +37916,50 @@ function parseTimeoutMinutes(value) {
   return minutes;
 }
 
-async function claimAndWait({ client, key, projectSetup, idempotencyKey, timeoutMs, sleep, now, log, secrets = [] }) {
+function parseBoolean(value, defaultValue) {
+  if (typeof value === 'boolean') return value;
+  if (value === undefined || value === null || String(value).trim() === '') return defaultValue;
+  const normalized = String(value).trim().toLowerCase();
+  if (normalized === 'true') return true;
+  if (normalized === 'false') return false;
+  throw new Error(`Invalid boolean "${value}": use true or false`);
+}
+
+function parseSequence(value) {
+  if (value === undefined || value === null || value === '') return null;
+  const num = Number(value);
+  return Number.isSafeInteger(num) && num >= 0 ? num : null;
+}
+
+// Best-effort lookup of environment failure details; never throws.
+async function readEnvironmentDetails({ client, environmentId, key, projectSetup, fallbackEnv, log, secrets = [] }) {
+  try {
+    if (environmentId) {
+      return { environmentId, environment: await getEnvironment(client, environmentId) };
+    }
+    const found = await findPreviewEnvironment(client, { key, projectSetup });
+    if (!found) return { environmentId: '', environment: null };
+    const id = found.id ?? found.environment_id ?? '';
+    if (!id) return { environmentId: '', environment: found };
+    return { environmentId: id, environment: await getEnvironment(client, id) };
+  } catch (lookupError) {
+    log.warning(`Could not read details for the failed preview: ${redact(lookupError?.message ?? lookupError, secrets)}`);
+    return { environmentId: environmentId || '', environment: fallbackEnv ?? null };
+  }
+}
+
+async function claimAndWait({
+  client, key, projectSetup, idempotencyKey, timeoutMs, sequence, revision, sleep, now, log, secrets = [],
+}) {
+  const deadline = now() + timeoutMs;
   const claimPath = `/v1/project-setups/${encodeURIComponent(projectSetup)}/prepared-preview/claim`;
+  const claimBody = { name: key };
+  if (sequence != null) claimBody.sequence = sequence;
+  if (revision) claimBody.revision = revision;
+
   let response;
   for (let attempt = 1; ; attempt++) {
-    response = await client.request('POST', claimPath, { body: { name: key }, idempotencyKey });
+    response = await client.request('POST', claimPath, { body: claimBody, idempotencyKey });
     const code = response.json?.error?.code;
     if (response.status === 409 && code === 'preview_cleanup_pending' && attempt < CLEANUP_PENDING_RETRIES) {
       log.info(`Previous preview is still being deleted; retrying claim (attempt ${attempt + 1}/${CLEANUP_PENDING_RETRIES})`);
@@ -37621,31 +37969,49 @@ async function claimAndWait({ client, key, projectSetup, idempotencyKey, timeout
     break;
   }
 
+  if (response.status === 409 && response.json?.error?.code === 'preview_superseded') {
+    throw new DriftverkError(
+      response.json.error.message || 'A newer preview run has already claimed this preview',
+      { status: 409, code: 'preview_superseded' },
+    );
+  }
   if (response.status === 409 && response.json?.error?.code === 'preview_failed') {
     const error = new DriftverkError(response.json.error.message || 'The preview environment failed', { status: 409, code: 'preview_failed' });
-    try {
-      const found = await findPreviewEnvironment(client, { key, projectSetup });
-      if (found) {
-        error.environmentId = found.id ?? found.environment_id;
-        error.environment = await getEnvironment(client, error.environmentId);
-      }
-    } catch (lookupError) {
-      log.warning(`Could not read details for the failed preview: ${redact(lookupError?.message ?? lookupError, secrets)}`);
-    }
+    const details = await readEnvironmentDetails({ client, key, projectSetup, log, secrets });
+    if (details.environmentId) error.environmentId = details.environmentId;
+    if (details.environment) error.environment = details.environment;
     throw error;
   }
-  if (!response.ok) throw apiError('Claiming preview', response);
+  if (!response.ok) {
+    const error = apiError('Claiming preview', response);
+    const details = await readEnvironmentDetails({ client, key, projectSetup, log, secrets });
+    if (details.environmentId) error.environmentId = details.environmentId;
+    if (details.environment) error.environment = details.environment;
+    throw error;
+  }
 
   const claim = response.json?.data ?? {};
   const environmentId = claim.environment_id;
   if (!environmentId) throw new DriftverkError('Claim response did not include environment_id');
   log.info(`Claimed environment ${environmentId} (source: ${claim.source ?? 'unknown'})`);
 
-  const deadline = now() + timeoutMs;
+  let lastEnv = null;
   for (;;) {
-    const env = await getEnvironment(client, environmentId);
+    let env;
+    try {
+      env = await getEnvironment(client, environmentId);
+    } catch (error) {
+      error.environmentId = environmentId;
+      const details = await readEnvironmentDetails({ client, environmentId, fallbackEnv: lastEnv, log, secrets });
+      if (details.environment) error.environment = details.environment;
+      throw error;
+    }
+    lastEnv = env;
+
     if (env.state === 'running' && !env.active_operation) {
-      return { environmentId, url: claim.preview_url || environmentPublicUrl(env) };
+      const links = environmentPublicLinks(claim, env);
+      const url = safeUrl(claim.preview_url) || environmentPublicUrl(env) || links[0]?.url || '';
+      return { environmentId, url, links, environment: env, deadline };
     }
     if (FAILED_STATES.has(env.state) || env.desired_state === 'deleted') {
       throw Object.assign(
@@ -37663,7 +38029,7 @@ async function claimAndWait({ client, key, projectSetup, idempotencyKey, timeout
   }
 }
 
-async function cleanup({ client, key, projectSetup, idempotencyKey, log }) {
+async function cleanup({ client, key, projectSetup, idempotencyKey, log, secrets = [] }) {
   const env = await findPreviewEnvironment(client, { key, projectSetup });
   if (!env) {
     log.info(`No preview environment found for ${key}; nothing to delete`);
@@ -37675,7 +38041,13 @@ async function cleanup({ client, key, projectSetup, idempotencyKey, log }) {
     log.info(`Environment ${environmentId} is already gone`);
     return { environmentId, deleted: false };
   }
-  if (!response.ok) throw apiError('Deleting preview', response);
+  if (!response.ok) {
+    const error = apiError('Deleting preview', response);
+    error.environmentId = environmentId;
+    const details = await readEnvironmentDetails({ client, environmentId, fallbackEnv: env, log, secrets });
+    if (details.environment) error.environment = details.environment;
+    throw error;
+  }
   log.info(`Deletion of environment ${environmentId} requested`);
   return { environmentId, deleted: true };
 }
@@ -37684,6 +38056,21 @@ async function cleanup({ client, key, projectSetup, idempotencyKey, log }) {
 async function run({ inputs, context, octokit, fetch, sleep, now, log }) {
   const secrets = [inputs.apiKey, inputs.githubToken];
   const result = { outcome: 'failed', url: '', environmentId: '', error: '' };
+
+  const apiKey = String(inputs.apiKey ?? '').trim();
+  let skipIfMissingKey = false;
+  try {
+    skipIfMissingKey = parseBoolean(inputs.skipIfMissingKey, false);
+  } catch (error) {
+    result.error = redact(error?.message ?? error, secrets);
+    return result;
+  }
+  if (skipIfMissingKey && !apiKey) {
+    log.notice('Skipping Driftverk preview because api-key is not set');
+    result.outcome = 'skipped';
+    return result;
+  }
+
   const pr = context.payload?.pull_request;
   if (!pr) {
     result.error = 'This action only runs on pull_request events';
@@ -37695,27 +38082,101 @@ async function run({ inputs, context, octokit, fetch, sleep, now, log }) {
     result.outcome = 'skipped';
     return result;
   }
+  if (!apiKey) {
+    result.error = 'Input required and not supplied: api-key';
+    return result;
+  }
+
+  let commentEnabled = true;
+  let commentMarker = MARKER;
+  let commentTemplate = '';
+  let portLabels = new Map();
+  let links = [];
+  let headSha = '';
+  let key = '';
 
   try {
-    const key = previewKey(context.payload.repository?.id, pr.number);
-    const client = createClient({ apiUrl: inputs.apiUrl, apiKey: inputs.apiKey, fetch });
+    commentEnabled = parseBoolean(inputs.comment, true);
+    commentMarker = normalizeMarker(inputs.commentMarker);
+    commentTemplate = inputs.commentTemplate ?? '';
+    portLabels = parsePortLabels(inputs.portLabels);
+
+    key = previewKey(context.payload.repository?.id, pr.number);
+    const client = createClient({ apiUrl: inputs.apiUrl, apiKey, fetch });
     const { data: current } = await octokit.rest.pulls.get({ owner, repo, pull_number: pr.number });
+    headSha = current.head?.sha ?? '';
     const suffix = `${context.runId}-${context.runAttempt}-${pr.number}`;
 
     if (current.state === 'closed') {
       const { environmentId, deleted } = await cleanup({
-        client, key, projectSetup: inputs.projectSetup, idempotencyKey: `preview-down-${suffix}`, log,
+        client, key, projectSetup: inputs.projectSetup, idempotencyKey: `preview-down-${suffix}`, log, secrets,
       });
       Object.assign(result, { outcome: deleted ? 'deleted' : 'absent', environmentId });
     } else {
-      const { environmentId, url } = await claimAndWait({
-        client, key, projectSetup: inputs.projectSetup, idempotencyKey: `preview-claim-${suffix}`,
-        timeoutMs: inputs.timeoutMs, sleep, now, log, secrets,
+      const rawCommand = inputs.command ?? '';
+      const hasCommand = String(rawCommand).trim() !== '';
+      const repoDir = String(inputs.repoDir ?? '').trim();
+      const script = hasCommand ? prepareUpdateCommand({ command: String(rawCommand), headSha, repoDir }) : '';
+      const sequence = hasCommand ? parseSequence(context.runId) : null;
+
+      const claimed = await claimAndWait({
+        client,
+        key,
+        projectSetup: inputs.projectSetup,
+        idempotencyKey: `preview-claim-${suffix}`,
+        timeoutMs: inputs.timeoutMs,
+        sequence: hasCommand ? sequence : null,
+        revision: hasCommand ? headSha : '',
+        sleep,
+        now,
+        log,
+        secrets,
       });
-      Object.assign(result, { outcome: 'ready', environmentId, url });
+      links = claimed.links;
+
+      if (hasCommand) {
+        try {
+          await runExecution({
+            client,
+            environmentId: claimed.environmentId,
+            environment: claimed.environment,
+            script,
+            repoDir,
+            sequence,
+            idempotencyKey: `preview-exec-${suffix}`,
+            deadline: claimed.deadline,
+            sleep,
+            now,
+            log,
+            secrets,
+          });
+        } catch (execError) {
+          if (!(execError instanceof DriftverkError && execError.code === 'preview_superseded')) {
+            execError.environmentId = claimed.environmentId;
+            const details = await readEnvironmentDetails({
+              client, environmentId: claimed.environmentId, fallbackEnv: claimed.environment, log, secrets,
+            });
+            if (details.environment) execError.environment = details.environment;
+          }
+          throw execError;
+        }
+      }
+
+      Object.assign(result, { outcome: 'ready', environmentId: claimed.environmentId, url: claimed.url });
     }
   } catch (error) {
+    if (error instanceof DriftverkError && error.code === 'preview_superseded') {
+      log.notice(`Preview ${key} was superseded by a newer run`);
+      Object.assign(result, { outcome: 'superseded', environmentId: error.environmentId ?? '', error: '' });
+      return result;
+    }
     const parts = [redact(error?.message ?? error, secrets)];
+    if (Array.isArray(error?.outputTail) && error.outputTail.length > 0) {
+      let tail = error.outputTail.join(' | ');
+      if (tail.length > 1_200) tail = tail.slice(-1_200);
+      log.error(`output: ${tail}`);
+      parts.push(`output: ${tail}`);
+    }
     for (const [label, value] of environmentDetails(error?.environment)) {
       const clean = redact(value, secrets);
       log.error(`${label}: ${clean}`);
@@ -37724,11 +38185,20 @@ async function run({ inputs, context, octokit, fetch, sleep, now, log }) {
     Object.assign(result, { outcome: 'failed', error: parts.join('; '), environmentId: error?.environmentId ?? '' });
   }
 
-  try {
-    const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
-    await upsertComment(octokit, { owner, repo, issueNumber: pr.number, body: commentBody(result, runUrl) });
-  } catch (error) {
-    log.warning(`Could not update the pull request comment: ${redact(error?.message ?? error, secrets)}`);
+  if (commentEnabled) {
+    try {
+      const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+      const body = commentBody(result, runUrl, {
+        marker: commentMarker,
+        template: commentTemplate,
+        links,
+        portLabels,
+        sha: headSha,
+      });
+      await upsertComment(octokit, { owner, repo, issueNumber: pr.number, body, marker: commentMarker });
+    } catch (error) {
+      log.warning(`Could not update the pull request comment: ${redact(error?.message ?? error, secrets)}`);
+    }
   }
   return result;
 }
@@ -37746,25 +38216,39 @@ async function main() {
   for (const secret of secrets) if (secret) core_setSecret(secret);
   let result;
   try {
-    if (!apiKey) throw new Error('Input required and not supplied: api-key');
-    const inputs = {
-      apiKey,
-      githubToken,
-      projectSetup: getInput('project-setup', { required: true }),
-      apiUrl: getInput('api-url') || 'https://app.driftverk.com',
-      timeoutMs: parseTimeoutMinutes(getInput('timeout') || '12') * 60_000,
-    };
-    const context = github_context;
-    if (!context.runAttempt) context.runAttempt = Number(process.env.GITHUB_RUN_ATTEMPT || 1);
-    result = await run({
-      inputs,
-      context,
-      octokit: getOctokit(githubToken),
-      fetch: globalThis.fetch,
-      sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
-      now: () => Date.now(),
-      log: { info: info, notice: notice, warning: warning, error: error },
-    });
+    const skipIfMissingKey = parseBoolean(getInput('skip-if-missing-key'), false);
+    if (skipIfMissingKey && !apiKey.trim()) {
+      notice('Skipping Driftverk preview because api-key is not set');
+      result = { outcome: 'skipped', url: '', environmentId: '', error: '' };
+    } else {
+      if (!apiKey.trim()) throw new Error('Input required and not supplied: api-key');
+      const inputs = {
+        apiKey,
+        githubToken,
+        projectSetup: getInput('project-setup', { required: true }),
+        apiUrl: getInput('api-url') || 'https://app.driftverk.com',
+        timeoutMs: parseTimeoutMinutes(getInput('timeout') || '12') * 60_000,
+        command: getInput('command'),
+        repoDir: getInput('repo-dir'),
+        comment: parseBoolean(getInput('comment'), true),
+        commentMarker: getInput('comment-marker'),
+        commentTemplate: getInput('comment-template'),
+        portLabels: getInput('port-labels'),
+        skipIfMissingKey,
+      };
+      const context = github_context;
+      if (!context.runAttempt) context.runAttempt = Number(process.env.GITHUB_RUN_ATTEMPT || 1);
+      if (!context.runId && process.env.GITHUB_RUN_ID) context.runId = Number(process.env.GITHUB_RUN_ID);
+      result = await run({
+        inputs,
+        context,
+        octokit: getOctokit(githubToken),
+        fetch: globalThis.fetch,
+        sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
+        now: () => Date.now(),
+        log: { info: info, notice: notice, warning: warning, error: error },
+      });
+    }
   } catch (error) {
     result = { outcome: 'failed', url: '', environmentId: '', error: redact(error?.message ?? error, secrets) };
   }
@@ -37772,6 +38256,7 @@ async function main() {
   setOutput('url', result.url);
   setOutput('environment-id', result.environmentId);
   setOutput('error', result.error);
+  setOutput('status', result.outcome);
   if (result.outcome === 'failed') setFailed(result.error);
   else if (result.url) info(`Preview URL: ${result.url}`);
 }
