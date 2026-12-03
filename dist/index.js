@@ -37434,6 +37434,7 @@ function redact(value, secrets = []) {
 ;// CONCATENATED MODULE: ./src/comment.js
 // Sticky pull request comment, identified by a hidden marker on its first line.
 const MARKER = '<!-- driftverk-preview -->';
+const BOT_LOGIN = 'github-actions[bot]';
 
 // Only plain https URLs without credentials are safe to post.
 function safeUrl(value) {
@@ -37447,11 +37448,24 @@ function safeUrl(value) {
   }
 }
 
-function normalizeMarker(value) {
-  const marker = String(value ?? '').trim();
+function expandMarker(value, sha) {
+  if (sha === undefined) return String(value ?? '');
+  const cleanSha = typeof sha === 'string' ? sha.trim() : '';
+  return String(value ?? '').replaceAll('{sha}', cleanSha);
+}
+
+function normalizeMarker(value, sha) {
+  const marker = expandMarker(value, sha).trim();
   if (!marker) return MARKER;
   if (/[\r\n]/.test(marker)) throw new Error('comment-marker must be a single line');
   return marker;
+}
+
+function normalizeMarkerPrefix(value, sha) {
+  const raw = expandMarker(value, sha);
+  if (!raw.trim()) return '';
+  if (/[\r\n]/.test(raw)) throw new Error('comment-marker-prefix must be a single line');
+  return raw;
 }
 
 function parsePortLabels(value) {
@@ -37475,13 +37489,28 @@ function parsePortLabels(value) {
 
 function formatPortLinks(links = [], portLabels = new Map()) {
   const labels = portLabels instanceof Map ? portLabels : parsePortLabels(portLabels);
-  const lines = [];
+  const valid = [];
+  const byPort = new Map();
   for (const entry of links) {
     const url = safeUrl(entry?.url);
     if (!url) continue;
     const port = Number(entry.port);
-    const label = labels.get(port) ?? String(entry.port);
-    lines.push(`- ${label}: ${url}`);
+    valid.push({ port, rawPort: entry.port, url });
+    if (!byPort.has(port)) byPort.set(port, url);
+  }
+
+  const lines = [];
+  const emitted = new Set();
+  for (const [port, label] of labels.entries()) {
+    const url = byPort.get(port);
+    if (!url) continue;
+    lines.push(`- ${label}: <${url}>`);
+    emitted.add(port);
+  }
+  for (const entry of valid) {
+    if (emitted.has(entry.port)) continue;
+    lines.push(`- ${entry.rawPort}: <${entry.url}>`);
+    emitted.add(entry.port);
   }
   return lines.join('\n');
 }
@@ -37493,11 +37522,11 @@ function firstLine(body) {
 }
 
 function commentBody(result, runUrl, options = {}) {
-  const marker = normalizeMarker(options.marker);
-  const url = safeUrl(result.url);
-  const linksText = formatPortLinks(options.links, options.portLabels);
   const sha = typeof options.sha === 'string' ? options.sha.trim() : '';
   const sha7 = sha ? sha.slice(0, 7) : '';
+  const marker = normalizeMarker(options.marker, sha);
+  const url = safeUrl(result.url);
+  const linksText = result.outcome === 'ready' ? formatPortLinks(options.links, options.portLabels) : '';
 
   if (options.template && String(options.template).trim() !== '') {
     const values = {
@@ -37508,10 +37537,14 @@ function commentBody(result, runUrl, options = {}) {
       'run-url': safeUrl(runUrl),
       sha,
     };
-    const rendered = String(options.template).replace(
-      /\{(status|url|links|error|run-url|sha)\}/g,
-      (_, key) => values[key],
-    );
+    const rendered = String(options.template)
+      .split(/\r?\n/)
+      .filter(line => !(
+        (line.includes('{url}') && !values.url) ||
+        (line.includes('{error}') && !values.error)
+      ))
+      .map(line => line.replace(/\{(status|url|links|error|run-url|sha)\}/g, (_, key) => values[key]))
+      .join('\n');
     return `${marker}\n${rendered}`;
   }
 
@@ -37544,12 +37577,46 @@ function commentBody(result, runUrl, options = {}) {
   return lines.join('\n');
 }
 
-async function upsertComment(octokit, { owner, repo, issueNumber, body, marker = MARKER }) {
-  const target = normalizeMarker(marker);
+async function upsertComment(octokit, { owner, repo, issueNumber, body, marker = MARKER, markerPrefix = '', sha = '' }) {
+  const target = normalizeMarker(marker, sha);
+  const prefix = normalizeMarkerPrefix(markerPrefix, sha);
   const comments = await octokit.paginate(octokit.rest.issues.listComments, {
     owner, repo, issue_number: issueNumber, per_page: 100,
   });
-  const existing = comments.find(comment => firstLine(comment.body) === target);
+
+  let ownerLoginResolved = false;
+  let ownerLogin = '';
+  async function getTokenOwnerLogin() {
+    if (ownerLoginResolved) return ownerLogin;
+    ownerLoginResolved = true;
+    try {
+      if (typeof octokit.rest?.users?.getAuthenticated === 'function') {
+        const { data } = await octokit.rest.users.getAuthenticated();
+        if (typeof data?.login === 'string') ownerLogin = data.login.toLowerCase();
+      }
+    } catch {
+      // Installation tokens (e.g. GITHUB_TOKEN) cannot call GET /user; fall back to github-actions[bot].
+    }
+    return ownerLogin;
+  }
+
+  let existing = null;
+  for (const comment of comments) {
+    const line = firstLine(comment.body);
+    const matched = line === target || (prefix !== '' && line.startsWith(prefix));
+    if (!matched) continue;
+    if ('user' in comment) {
+      const login = typeof comment.user?.login === 'string' ? comment.user.login.toLowerCase() : '';
+      if (!login) continue;
+      if (login !== BOT_LOGIN) {
+        const tokenOwner = await getTokenOwnerLogin();
+        if (!tokenOwner || login !== tokenOwner) continue;
+      }
+    }
+    existing = comment;
+    break;
+  }
+
   if (existing) {
     await octokit.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
   } else {
@@ -37706,12 +37773,16 @@ function shellLiteral(value) {
   return `'${String(value).replaceAll("'", "'\"'\"'")}'`;
 }
 
-// Mirrors Driftverk CLI previewUpdateCommand(ref, command).
-function buildUpdateCommand(ref, command) {
+// Mirrors Driftverk CLI previewUpdateCommand(ref, command), with optional quoted exports
+// placed after checkout/verify and before `sh -c`.
+function buildUpdateCommand(ref, command, envExports = []) {
   const verify = FULL_SHA_RE.test(ref)
     ? '{ test "$(git rev-parse HEAD)" = "$DRIFTVERK_REF" || { echo "checked out $(git rev-parse HEAD), expected $DRIFTVERK_REF" >&2; false; }; } && '
     : '';
-  return `export DRIFTVERK_REF=${shellLiteral(ref)}\ngit fetch --depth 1 origin "$DRIFTVERK_REF" && git checkout --detach FETCH_HEAD && ${verify}sh -c ${shellLiteral(command)}`;
+  const exportsPart = envExports
+    .map(([name, value]) => `export ${name}=${shellLiteral(value)} && `)
+    .join('');
+  return `export DRIFTVERK_REF=${shellLiteral(ref)}\ngit fetch --depth 1 origin "$DRIFTVERK_REF" && git checkout --detach FETCH_HEAD && ${verify}${exportsPart}sh -c ${shellLiteral(command)}`;
 }
 
 function validateRepoDir(repoDir) {
@@ -37722,7 +37793,7 @@ function validateRepoDir(repoDir) {
   return repoDir;
 }
 
-function prepareUpdateCommand({ command, headSha, repoDir }) {
+function prepareUpdateCommand({ command, headSha, repoDir, envExports = [] }) {
   validateRepoDir(repoDir);
   if (!headSha || !FULL_SHA_RE.test(headSha)) {
     throw new Error('Pull request head SHA is missing or invalid');
@@ -37730,7 +37801,12 @@ function prepareUpdateCommand({ command, headSha, repoDir }) {
   if (command.includes('\0')) {
     throw new Error('command must not contain NUL characters');
   }
-  const script = buildUpdateCommand(headSha, command);
+  for (const [, value] of envExports) {
+    if (String(value).includes('\0')) {
+      throw new Error('exported environment value must not contain NUL characters');
+    }
+  }
+  const script = buildUpdateCommand(headSha, command, envExports);
   if (script.length > MAX_COMMAND_LENGTH) {
     throw new Error(`Update command exceeds the ${MAX_COMMAND_LENGTH} character limit (${script.length} characters)`);
   }
@@ -37890,8 +37966,96 @@ async function runExecution({
   }
 }
 
+;// CONCATENATED MODULE: ./src/artifact.js
+// Resolves a short-lived GitHub Actions artifact download URL for the command step.
+
+const DEFAULT_ARTIFACT_ENV = 'PREVIEW_CLIENT_ARTIFACT_URL';
+const ARTIFACT_ID_RE = /^[1-9][0-9]*$/;
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const MAX_ARTIFACT_PAGES = 50;
+const REQUEST_TIMEOUT_MS = 30_000;
+
+function parseArtifactConfig({ artifactId, artifactName, artifactEnv } = {}) {
+  const id = String(artifactId ?? '').trim();
+  const name = String(artifactName ?? '').trim();
+  if (!id && !name) return null;
+  if (id && !ARTIFACT_ID_RE.test(id)) {
+    throw new Error(`Invalid artifact-id "${id}": must be a positive integer`);
+  }
+  const envName = String(artifactEnv ?? '').trim() || DEFAULT_ARTIFACT_ENV;
+  if (!ENV_NAME_RE.test(envName)) {
+    throw new Error(`Invalid artifact-env "${envName}": must match /^[A-Za-z_][A-Za-z0-9_]*$/`);
+  }
+  return { id, name: id ? '' : name, envName };
+}
+
+async function findRunArtifactId({ apiUrl, owner, repo, runId, name, githubToken, fetch }) {
+  const base = apiUrl.replace(/\/+$/, '');
+  const matches = [];
+  let seen = 0;
+  for (let page = 1; page <= MAX_ARTIFACT_PAGES; page++) {
+    const url = `${base}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${encodeURIComponent(runId)}/artifacts?per_page=100&page=${page}`;
+    const response = await fetch(url, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${githubToken}`, Accept: 'application/vnd.github+json' },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (!response.ok) {
+      throw new Error(`Listing workflow run artifacts failed: HTTP ${response.status}`);
+    }
+    const text = await response.text();
+    const json = text ? JSON.parse(text) : {};
+    const items = Array.isArray(json?.artifacts) ? json.artifacts : [];
+    for (const item of items) {
+      if (item?.name === name) matches.push(item);
+    }
+    seen += items.length;
+    const total = typeof json?.total_count === 'number' ? json.total_count : null;
+    if (items.length === 0 || items.length < 100 || (total !== null && seen >= total)) break;
+  }
+  if (matches.length === 0) {
+    throw new Error(`Artifact "${name}" not found in this workflow run`);
+  }
+  matches.sort((a, b) => {
+    const diff = (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0);
+    return diff !== 0 ? diff : Number(b.id || 0) - Number(a.id || 0);
+  });
+  const id = String(matches[0].id ?? '');
+  if (!ARTIFACT_ID_RE.test(id)) {
+    throw new Error(`Artifact "${name}" did not include a valid id`);
+  }
+  return id;
+}
+
+async function resolveArtifactUrl({
+  config, apiUrl, owner, repo, runId, githubToken, fetch, setSecret, secrets,
+}) {
+  const base = (apiUrl || 'https://api.github.com').replace(/\/+$/, '');
+  const id = config.id || await findRunArtifactId({
+    apiUrl: base, owner, repo, runId, name: config.name, githubToken, fetch,
+  });
+
+  const download = await fetch(
+    `${base}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/artifacts/${encodeURIComponent(id)}/zip`,
+    {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${githubToken}`, Accept: 'application/vnd.github+json' },
+      redirect: 'manual',
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    },
+  );
+  const artifactURL = download.headers?.get?.('location');
+  if (download.status !== 302 || !artifactURL?.startsWith('https://')) {
+    throw new Error(`Artifact download URL unavailable: HTTP ${download.status}`);
+  }
+  if (typeof setSecret === 'function') setSecret(artifactURL);
+  if (Array.isArray(secrets)) secrets.push(artifactURL);
+  return artifactURL;
+}
+
 ;// CONCATENATED MODULE: ./src/preview.js
 // Core claim / wait / command / cleanup flow. Everything external (fetch, time, GitHub) is injected.
+
 
 
 
@@ -38053,7 +38217,7 @@ async function cleanup({ client, key, projectSetup, idempotencyKey, log, secrets
 }
 
 // Runs the action. Returns { outcome, url, environmentId, error }; never throws.
-async function run({ inputs, context, octokit, fetch, sleep, now, log }) {
+async function run({ inputs, context, octokit, fetch, sleep, now, log, setSecret = () => {} }) {
   const secrets = [inputs.apiKey, inputs.githubToken];
   const result = { outcome: 'failed', url: '', environmentId: '', error: '' };
 
@@ -38089,6 +38253,7 @@ async function run({ inputs, context, octokit, fetch, sleep, now, log }) {
 
   let commentEnabled = true;
   let commentMarker = MARKER;
+  let commentMarkerPrefix = '';
   let commentTemplate = '';
   let portLabels = new Map();
   let links = [];
@@ -38098,6 +38263,7 @@ async function run({ inputs, context, octokit, fetch, sleep, now, log }) {
   try {
     commentEnabled = parseBoolean(inputs.comment, true);
     commentMarker = normalizeMarker(inputs.commentMarker);
+    commentMarkerPrefix = normalizeMarkerPrefix(inputs.commentMarkerPrefix);
     commentTemplate = inputs.commentTemplate ?? '';
     portLabels = parsePortLabels(inputs.portLabels);
 
@@ -38116,6 +38282,14 @@ async function run({ inputs, context, octokit, fetch, sleep, now, log }) {
       const rawCommand = inputs.command ?? '';
       const hasCommand = String(rawCommand).trim() !== '';
       const repoDir = String(inputs.repoDir ?? '').trim();
+      const artifactConfig = parseArtifactConfig({
+        artifactId: inputs.artifactId,
+        artifactName: inputs.artifactName,
+        artifactEnv: inputs.artifactEnv,
+      });
+      if (artifactConfig && !hasCommand) {
+        throw new Error('artifact-id and artifact-name require the command input');
+      }
       const script = hasCommand ? prepareUpdateCommand({ command: String(rawCommand), headSha, repoDir }) : '';
       const sequence = hasCommand ? parseSequence(context.runId) : null;
 
@@ -38136,11 +38310,31 @@ async function run({ inputs, context, octokit, fetch, sleep, now, log }) {
 
       if (hasCommand) {
         try {
+          let finalScript = script;
+          if (artifactConfig) {
+            const artifactUrl = await resolveArtifactUrl({
+              config: artifactConfig,
+              apiUrl: context.apiUrl || 'https://api.github.com',
+              owner,
+              repo,
+              runId: context.runId,
+              githubToken: inputs.githubToken,
+              fetch,
+              setSecret,
+              secrets,
+            });
+            finalScript = prepareUpdateCommand({
+              command: String(rawCommand),
+              headSha,
+              repoDir,
+              envExports: [[artifactConfig.envName, artifactUrl]],
+            });
+          }
           await runExecution({
             client,
             environmentId: claimed.environmentId,
             environment: claimed.environment,
-            script,
+            script: finalScript,
             repoDir,
             sequence,
             idempotencyKey: `preview-exec-${suffix}`,
@@ -38195,7 +38389,15 @@ async function run({ inputs, context, octokit, fetch, sleep, now, log }) {
         portLabels,
         sha: headSha,
       });
-      await upsertComment(octokit, { owner, repo, issueNumber: pr.number, body, marker: commentMarker });
+      await upsertComment(octokit, {
+        owner,
+        repo,
+        issueNumber: pr.number,
+        body,
+        marker: commentMarker,
+        markerPrefix: commentMarkerPrefix,
+        sha: headSha,
+      });
     } catch (error) {
       log.warning(`Could not update the pull request comment: ${redact(error?.message ?? error, secrets)}`);
     }
@@ -38230,8 +38432,12 @@ async function main() {
         timeoutMs: parseTimeoutMinutes(getInput('timeout') || '12') * 60_000,
         command: getInput('command'),
         repoDir: getInput('repo-dir'),
+        artifactId: getInput('artifact-id'),
+        artifactName: getInput('artifact-name'),
+        artifactEnv: getInput('artifact-env'),
         comment: parseBoolean(getInput('comment'), true),
         commentMarker: getInput('comment-marker'),
+        commentMarkerPrefix: getInput('comment-marker-prefix', { trimWhitespace: false }),
         commentTemplate: getInput('comment-template'),
         portLabels: getInput('port-labels'),
         skipIfMissingKey,
@@ -38239,6 +38445,7 @@ async function main() {
       const context = github_context;
       if (!context.runAttempt) context.runAttempt = Number(process.env.GITHUB_RUN_ATTEMPT || 1);
       if (!context.runId && process.env.GITHUB_RUN_ID) context.runId = Number(process.env.GITHUB_RUN_ID);
+      if (!context.apiUrl && process.env.GITHUB_API_URL) context.apiUrl = process.env.GITHUB_API_URL;
       result = await run({
         inputs,
         context,
@@ -38247,6 +38454,7 @@ async function main() {
         sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
         now: () => Date.now(),
         log: { info: info, notice: notice, warning: warning, error: error },
+        setSecret: core_setSecret,
       });
     }
   } catch (error) {

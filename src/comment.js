@@ -1,5 +1,6 @@
 // Sticky pull request comment, identified by a hidden marker on its first line.
 export const MARKER = '<!-- driftverk-preview -->';
+const BOT_LOGIN = 'github-actions[bot]';
 
 // Only plain https URLs without credentials are safe to post.
 export function safeUrl(value) {
@@ -13,11 +14,24 @@ export function safeUrl(value) {
   }
 }
 
-export function normalizeMarker(value) {
-  const marker = String(value ?? '').trim();
+export function expandMarker(value, sha) {
+  if (sha === undefined) return String(value ?? '');
+  const cleanSha = typeof sha === 'string' ? sha.trim() : '';
+  return String(value ?? '').replaceAll('{sha}', cleanSha);
+}
+
+export function normalizeMarker(value, sha) {
+  const marker = expandMarker(value, sha).trim();
   if (!marker) return MARKER;
   if (/[\r\n]/.test(marker)) throw new Error('comment-marker must be a single line');
   return marker;
+}
+
+export function normalizeMarkerPrefix(value, sha) {
+  const raw = expandMarker(value, sha);
+  if (!raw.trim()) return '';
+  if (/[\r\n]/.test(raw)) throw new Error('comment-marker-prefix must be a single line');
+  return raw;
 }
 
 export function parsePortLabels(value) {
@@ -41,13 +55,28 @@ export function parsePortLabels(value) {
 
 export function formatPortLinks(links = [], portLabels = new Map()) {
   const labels = portLabels instanceof Map ? portLabels : parsePortLabels(portLabels);
-  const lines = [];
+  const valid = [];
+  const byPort = new Map();
   for (const entry of links) {
     const url = safeUrl(entry?.url);
     if (!url) continue;
     const port = Number(entry.port);
-    const label = labels.get(port) ?? String(entry.port);
-    lines.push(`- ${label}: ${url}`);
+    valid.push({ port, rawPort: entry.port, url });
+    if (!byPort.has(port)) byPort.set(port, url);
+  }
+
+  const lines = [];
+  const emitted = new Set();
+  for (const [port, label] of labels.entries()) {
+    const url = byPort.get(port);
+    if (!url) continue;
+    lines.push(`- ${label}: <${url}>`);
+    emitted.add(port);
+  }
+  for (const entry of valid) {
+    if (emitted.has(entry.port)) continue;
+    lines.push(`- ${entry.rawPort}: <${entry.url}>`);
+    emitted.add(entry.port);
   }
   return lines.join('\n');
 }
@@ -59,11 +88,11 @@ function firstLine(body) {
 }
 
 export function commentBody(result, runUrl, options = {}) {
-  const marker = normalizeMarker(options.marker);
-  const url = safeUrl(result.url);
-  const linksText = formatPortLinks(options.links, options.portLabels);
   const sha = typeof options.sha === 'string' ? options.sha.trim() : '';
   const sha7 = sha ? sha.slice(0, 7) : '';
+  const marker = normalizeMarker(options.marker, sha);
+  const url = safeUrl(result.url);
+  const linksText = result.outcome === 'ready' ? formatPortLinks(options.links, options.portLabels) : '';
 
   if (options.template && String(options.template).trim() !== '') {
     const values = {
@@ -74,10 +103,14 @@ export function commentBody(result, runUrl, options = {}) {
       'run-url': safeUrl(runUrl),
       sha,
     };
-    const rendered = String(options.template).replace(
-      /\{(status|url|links|error|run-url|sha)\}/g,
-      (_, key) => values[key],
-    );
+    const rendered = String(options.template)
+      .split(/\r?\n/)
+      .filter(line => !(
+        (line.includes('{url}') && !values.url) ||
+        (line.includes('{error}') && !values.error)
+      ))
+      .map(line => line.replace(/\{(status|url|links|error|run-url|sha)\}/g, (_, key) => values[key]))
+      .join('\n');
     return `${marker}\n${rendered}`;
   }
 
@@ -110,12 +143,46 @@ export function commentBody(result, runUrl, options = {}) {
   return lines.join('\n');
 }
 
-export async function upsertComment(octokit, { owner, repo, issueNumber, body, marker = MARKER }) {
-  const target = normalizeMarker(marker);
+export async function upsertComment(octokit, { owner, repo, issueNumber, body, marker = MARKER, markerPrefix = '', sha = '' }) {
+  const target = normalizeMarker(marker, sha);
+  const prefix = normalizeMarkerPrefix(markerPrefix, sha);
   const comments = await octokit.paginate(octokit.rest.issues.listComments, {
     owner, repo, issue_number: issueNumber, per_page: 100,
   });
-  const existing = comments.find(comment => firstLine(comment.body) === target);
+
+  let ownerLoginResolved = false;
+  let ownerLogin = '';
+  async function getTokenOwnerLogin() {
+    if (ownerLoginResolved) return ownerLogin;
+    ownerLoginResolved = true;
+    try {
+      if (typeof octokit.rest?.users?.getAuthenticated === 'function') {
+        const { data } = await octokit.rest.users.getAuthenticated();
+        if (typeof data?.login === 'string') ownerLogin = data.login.toLowerCase();
+      }
+    } catch {
+      // Installation tokens (e.g. GITHUB_TOKEN) cannot call GET /user; fall back to github-actions[bot].
+    }
+    return ownerLogin;
+  }
+
+  let existing = null;
+  for (const comment of comments) {
+    const line = firstLine(comment.body);
+    const matched = line === target || (prefix !== '' && line.startsWith(prefix));
+    if (!matched) continue;
+    if ('user' in comment) {
+      const login = typeof comment.user?.login === 'string' ? comment.user.login.toLowerCase() : '';
+      if (!login) continue;
+      if (login !== BOT_LOGIN) {
+        const tokenOwner = await getTokenOwnerLogin();
+        if (!tokenOwner || login !== tokenOwner) continue;
+      }
+    }
+    existing = comment;
+    break;
+  }
+
   if (existing) {
     await octokit.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
   } else {

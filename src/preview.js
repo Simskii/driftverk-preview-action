@@ -5,9 +5,10 @@ import {
   environmentPublicUrl, findPreviewEnvironment, getEnvironment,
 } from './driftverk.js';
 import {
-  MARKER, commentBody, normalizeMarker, parsePortLabels, safeUrl, upsertComment,
+  MARKER, commentBody, normalizeMarker, normalizeMarkerPrefix, parsePortLabels, safeUrl, upsertComment,
 } from './comment.js';
 import { prepareUpdateCommand, runExecution } from './execution.js';
+import { parseArtifactConfig, resolveArtifactUrl } from './artifact.js';
 
 export const POLL_INTERVAL_MS = 2_000;
 export const CLEANUP_PENDING_RETRIES = 12;
@@ -165,7 +166,7 @@ export async function cleanup({ client, key, projectSetup, idempotencyKey, log, 
 }
 
 // Runs the action. Returns { outcome, url, environmentId, error }; never throws.
-export async function run({ inputs, context, octokit, fetch, sleep, now, log }) {
+export async function run({ inputs, context, octokit, fetch, sleep, now, log, setSecret = () => {} }) {
   const secrets = [inputs.apiKey, inputs.githubToken];
   const result = { outcome: 'failed', url: '', environmentId: '', error: '' };
 
@@ -201,6 +202,7 @@ export async function run({ inputs, context, octokit, fetch, sleep, now, log }) 
 
   let commentEnabled = true;
   let commentMarker = MARKER;
+  let commentMarkerPrefix = '';
   let commentTemplate = '';
   let portLabels = new Map();
   let links = [];
@@ -210,6 +212,7 @@ export async function run({ inputs, context, octokit, fetch, sleep, now, log }) 
   try {
     commentEnabled = parseBoolean(inputs.comment, true);
     commentMarker = normalizeMarker(inputs.commentMarker);
+    commentMarkerPrefix = normalizeMarkerPrefix(inputs.commentMarkerPrefix);
     commentTemplate = inputs.commentTemplate ?? '';
     portLabels = parsePortLabels(inputs.portLabels);
 
@@ -228,6 +231,14 @@ export async function run({ inputs, context, octokit, fetch, sleep, now, log }) 
       const rawCommand = inputs.command ?? '';
       const hasCommand = String(rawCommand).trim() !== '';
       const repoDir = String(inputs.repoDir ?? '').trim();
+      const artifactConfig = parseArtifactConfig({
+        artifactId: inputs.artifactId,
+        artifactName: inputs.artifactName,
+        artifactEnv: inputs.artifactEnv,
+      });
+      if (artifactConfig && !hasCommand) {
+        throw new Error('artifact-id and artifact-name require the command input');
+      }
       const script = hasCommand ? prepareUpdateCommand({ command: String(rawCommand), headSha, repoDir }) : '';
       const sequence = hasCommand ? parseSequence(context.runId) : null;
 
@@ -248,11 +259,31 @@ export async function run({ inputs, context, octokit, fetch, sleep, now, log }) 
 
       if (hasCommand) {
         try {
+          let finalScript = script;
+          if (artifactConfig) {
+            const artifactUrl = await resolveArtifactUrl({
+              config: artifactConfig,
+              apiUrl: context.apiUrl || 'https://api.github.com',
+              owner,
+              repo,
+              runId: context.runId,
+              githubToken: inputs.githubToken,
+              fetch,
+              setSecret,
+              secrets,
+            });
+            finalScript = prepareUpdateCommand({
+              command: String(rawCommand),
+              headSha,
+              repoDir,
+              envExports: [[artifactConfig.envName, artifactUrl]],
+            });
+          }
           await runExecution({
             client,
             environmentId: claimed.environmentId,
             environment: claimed.environment,
-            script,
+            script: finalScript,
             repoDir,
             sequence,
             idempotencyKey: `preview-exec-${suffix}`,
@@ -307,7 +338,15 @@ export async function run({ inputs, context, octokit, fetch, sleep, now, log }) 
         portLabels,
         sha: headSha,
       });
-      await upsertComment(octokit, { owner, repo, issueNumber: pr.number, body, marker: commentMarker });
+      await upsertComment(octokit, {
+        owner,
+        repo,
+        issueNumber: pr.number,
+        body,
+        marker: commentMarker,
+        markerPrefix: commentMarkerPrefix,
+        sha: headSha,
+      });
     } catch (error) {
       log.warning(`Could not update the pull request comment: ${redact(error?.message ?? error, secrets)}`);
     }

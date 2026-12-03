@@ -21,7 +21,7 @@ inputs:
     required: false
     default: "12"
   github-token:
-    description: Token used to read the pull request and write the sticky comment. Needs pull-requests write permission.
+    description: Token used to read the pull request, resolve optional workflow artifacts, and write the sticky comment. Needs pull-requests write (and actions read when using artifact inputs).
     required: false
     default: ${{ github.token }}
   command:
@@ -32,20 +32,36 @@ inputs:
     description: Optional absolute path inside the environment to run command in. Defaults to the environment's workspace_path.
     required: false
     default: ""
+  artifact-id:
+    description: Optional numeric GitHub Actions artifact ID whose signed download URL is resolved after claim and exported to command. Wins over artifact-name if both are set.
+    required: false
+    default: ""
+  artifact-name:
+    description: Optional GitHub Actions artifact name in the current workflow run whose signed download URL is resolved after claim and exported to command.
+    required: false
+    default: ""
+  artifact-env:
+    description: Environment variable name exported to command for the resolved artifact download URL.
+    required: false
+    default: PREVIEW_CLIENT_ARTIFACT_URL
   comment:
     description: Whether to post or update the sticky pull request comment.
     required: false
     default: "true"
   comment-marker:
-    description: Single-line marker placed on line 1 of the sticky pull request comment to identify it for updates.
+    description: Single-line marker placed on line 1 of the sticky pull request comment to identify it for updates. Supports {sha}.
     required: false
     default: "<!-- driftverk-preview -->"
+  comment-marker-prefix:
+    description: Optional single-line prefix matched against line 1 of existing comments authored by github-actions[bot] or the token owner. Supports {sha}.
+    required: false
+    default: ""
   comment-template:
-    description: Optional custom comment body placed after the marker. Supports {status}, {url}, {links}, {error}, {run-url}, and {sha}.
+    description: Optional custom comment body placed after the marker. Supports {status}, {url}, {links}, {error}, {run-url}, and {sha}; lines containing an empty {url} or {error} are omitted.
     required: false
     default: ""
   port-labels:
-    description: Optional comma-separated port=Label pairs (for example 8080=Web,4000=API) used to label public port links in the comment.
+    description: Optional comma-separated port=Label pairs (for example 8080=Web,4000=API) used to label and order public port links in the comment.
     required: false
     default: ""
   skip-if-missing-key:

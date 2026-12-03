@@ -540,7 +540,7 @@ test('custom comment-marker, comment-template placeholders, and comment=false wo
   assert.equal(h.writes[0].comment_id, 21);
   assert.equal(
     h.writes[0].body,
-    `${customMarker}\nStatus: ready\nMain: https://8080-p.acme.test/\nLinks:\n- API: https://4000-p.acme.test/\n- Web: https://8080-p.acme.test/\nError: \nRun: https://github.com/acme/app/actions/runs/1001\nSHA: ${HEAD_SHA}`,
+    `${customMarker}\nStatus: ready\nMain: https://8080-p.acme.test/\nLinks:\n- Web: <https://8080-p.acme.test/>\n- API: <https://4000-p.acme.test/>\nRun: https://github.com/acme/app/actions/runs/1001\nSHA: ${HEAD_SHA}`,
   );
 
   // Placeholders in error values must not be recursively expanded.
@@ -601,9 +601,7 @@ test('multiple port links apply port-labels, fall back to port number, and filte
   assert.equal(result.url, 'https://8080-pub.acme.test/');
   const body = h.writes[0].body;
   assert.match(body, /Preview: https:\/\/8080-pub\.acme\.test\//);
-  assert.match(body, /- API: https:\/\/4000-pub\.acme\.test\//);
-  assert.match(body, /- Web: https:\/\/8080-pub\.acme\.test\//);
-  assert.match(body, /- 9001: https:\/\/9001-pub\.acme\.test\//);
+  assert.match(body, /- Web: <https:\/\/8080-pub\.acme\.test\/>\n- API: <https:\/\/4000-pub\.acme\.test\/>\n- 9001: <https:\/\/9001-pub\.acme\.test\/>/);
   assert.ok(!body.includes('5432-priv.acme.test'));
   assert.ok(!body.includes('insecure.acme.test'));
 

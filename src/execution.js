@@ -14,12 +14,16 @@ export function shellLiteral(value) {
   return `'${String(value).replaceAll("'", "'\"'\"'")}'`;
 }
 
-// Mirrors Driftverk CLI previewUpdateCommand(ref, command).
-export function buildUpdateCommand(ref, command) {
+// Mirrors Driftverk CLI previewUpdateCommand(ref, command), with optional quoted exports
+// placed after checkout/verify and before `sh -c`.
+export function buildUpdateCommand(ref, command, envExports = []) {
   const verify = FULL_SHA_RE.test(ref)
     ? '{ test "$(git rev-parse HEAD)" = "$DRIFTVERK_REF" || { echo "checked out $(git rev-parse HEAD), expected $DRIFTVERK_REF" >&2; false; }; } && '
     : '';
-  return `export DRIFTVERK_REF=${shellLiteral(ref)}\ngit fetch --depth 1 origin "$DRIFTVERK_REF" && git checkout --detach FETCH_HEAD && ${verify}sh -c ${shellLiteral(command)}`;
+  const exportsPart = envExports
+    .map(([name, value]) => `export ${name}=${shellLiteral(value)} && `)
+    .join('');
+  return `export DRIFTVERK_REF=${shellLiteral(ref)}\ngit fetch --depth 1 origin "$DRIFTVERK_REF" && git checkout --detach FETCH_HEAD && ${verify}${exportsPart}sh -c ${shellLiteral(command)}`;
 }
 
 export function validateRepoDir(repoDir) {
@@ -30,7 +34,7 @@ export function validateRepoDir(repoDir) {
   return repoDir;
 }
 
-export function prepareUpdateCommand({ command, headSha, repoDir }) {
+export function prepareUpdateCommand({ command, headSha, repoDir, envExports = [] }) {
   validateRepoDir(repoDir);
   if (!headSha || !FULL_SHA_RE.test(headSha)) {
     throw new Error('Pull request head SHA is missing or invalid');
@@ -38,7 +42,12 @@ export function prepareUpdateCommand({ command, headSha, repoDir }) {
   if (command.includes('\0')) {
     throw new Error('command must not contain NUL characters');
   }
-  const script = buildUpdateCommand(headSha, command);
+  for (const [, value] of envExports) {
+    if (String(value).includes('\0')) {
+      throw new Error('exported environment value must not contain NUL characters');
+    }
+  }
+  const script = buildUpdateCommand(headSha, command, envExports);
   if (script.length > MAX_COMMAND_LENGTH) {
     throw new Error(`Update command exceeds the ${MAX_COMMAND_LENGTH} character limit (${script.length} characters)`);
   }
