@@ -13,7 +13,7 @@ This version does not run an in-environment update command (for example, deployi
 
 Add the API key as the repository secret `DRIFTVERK_API_KEY` and the project setup ID as the repository variable `DRIFTVERK_PROJECT_SETUP`.
 
-There is no release tag yet. Pin the action to a full commit SHA for now.
+Use `@v1` for the latest v1 release, or pin to a full commit SHA for immutable workflows.
 
 ```yaml
 name: Driftverk PR previews
@@ -37,7 +37,7 @@ jobs:
     timeout-minutes: 20
     steps:
       - id: preview
-        uses: Simskii/driftverk-preview-action@<commit-sha>
+        uses: Simskii/driftverk-preview-action@v1
         with:
           api-key: ${{ secrets.DRIFTVERK_API_KEY }}
           project-setup: ${{ vars.DRIFTVERK_PROJECT_SETUP }}

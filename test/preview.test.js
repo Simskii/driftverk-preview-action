@@ -180,13 +180,62 @@ test('409 preview_failed still fails when no environment is found', async () => 
 test('timeout while the environment stays provisioning', async () => {
   const h = harness({
     timeoutMs: 10_000,
-    handler: call => call.method === 'POST' ? claimOk : json(200, { data: { id: 'env-1', state: 'provisioning' } }),
+    handler: call => call.method === 'POST' ? claimOk : json(200, { data: {
+      id: 'env-1', state: 'provisioning', blocked_reason: 'waiting for compute host',
+    } }),
   });
   const result = await h.go();
   assert.equal(result.outcome, 'failed');
   assert.match(result.error, /Preview wake timed out/);
   assert.match(result.error, /state: provisioning/);
+  assert.match(result.error, /blocked_reason: waiting for compute host/);
   assert.equal(result.environmentId, 'env-1');
+});
+
+test('non-public preview_port URL from GET environment is not posted as public URL', async () => {
+  const h = harness({
+    handler: call => {
+      if (call.method === 'POST') return json(200, { data: { environment_id: 'env-1', source: 'pool', preview_url: null, preview_urls: {} } });
+      return json(200, { data: {
+        id: 'env-1', state: 'running', preview_port: 3000, public_ports: [],
+        preview_urls: [{ port: 3000, url: 'https://3000-priv.acme.test/' }],
+      } });
+    },
+  });
+  const result = await h.go();
+  assert.deepEqual(result, { outcome: 'ready', url: '', environmentId: 'env-1', error: '' });
+  assert.match(h.writes[0].body, /no public preview URL/);
+  assert.ok(!h.writes[0].body.includes('3000-priv.acme.test'));
+});
+
+test('fallback public URL from GET environment prefers listed preview_port', async () => {
+  const h = harness({
+    handler: call => {
+      if (call.method === 'POST') return json(200, { data: { environment_id: 'env-1', source: 'pool', preview_url: null, preview_urls: {} } });
+      return json(200, { data: {
+        id: 'env-1', state: 'running', preview_port: 8080, public_ports: [4000, 8080],
+        preview_urls: [
+          { port: 4000, url: 'https://4000-pub.acme.test/' },
+          { port: 8080, url: 'https://8080-pub.acme.test/' },
+        ],
+      } });
+    },
+  });
+  const result = await h.go();
+  assert.deepEqual(result, { outcome: 'ready', url: 'https://8080-pub.acme.test/', environmentId: 'env-1', error: '' });
+});
+
+test('409 preview_failed lookup warning is redacted', async () => {
+  const h = harness({
+    handler: call => {
+      if (call.method === 'POST') return json(409, { error: { code: 'preview_failed', message: 'The preview environment failed: host offline' } });
+      if (call.path === '/v1/environments') return json(500, { error: { code: 'internal', message: `leak ${API_KEY} https://secret.acme.test` } });
+    },
+  });
+  const result = await h.go();
+  assert.equal(result.outcome, 'failed');
+  assert.ok(h.logs.some(line => line.includes('[redacted]') && line.includes('[redacted URL]')));
+  assert.ok(h.logs.every(line => !line.includes(API_KEY) && !line.includes('secret.acme.test')));
 });
 
 test('preview_cleanup_pending is retried then succeeds', async () => {

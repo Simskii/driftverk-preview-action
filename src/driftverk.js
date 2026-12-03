@@ -87,7 +87,11 @@ export function environmentDetails(env) {
 }
 
 // A public URL from a GET environment record (preview_urls is an array of {port, url}).
+// Only ports in public_ports are public; an unlisted preview_port requires a signed grant.
 export function environmentPublicUrl(env) {
-  if (!Array.isArray(env?.preview_urls)) return '';
-  return env.preview_urls.find(entry => entry?.url)?.url ?? '';
+  if (!Array.isArray(env?.preview_urls) || !Array.isArray(env?.public_ports)) return '';
+  const publicPorts = new Set(env.public_ports);
+  const publicUrls = env.preview_urls.filter(entry => entry?.url && publicPorts.has(entry.port));
+  const main = env.preview_port != null ? publicUrls.find(entry => entry.port === env.preview_port) : null;
+  return main?.url ?? publicUrls[0]?.url ?? '';
 }

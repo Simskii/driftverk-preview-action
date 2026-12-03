@@ -25,7 +25,7 @@ export function parseTimeoutMinutes(value) {
   return minutes;
 }
 
-export async function claimAndWait({ client, key, projectSetup, idempotencyKey, timeoutMs, sleep, now, log }) {
+export async function claimAndWait({ client, key, projectSetup, idempotencyKey, timeoutMs, sleep, now, log, secrets = [] }) {
   const claimPath = `/v1/project-setups/${encodeURIComponent(projectSetup)}/prepared-preview/claim`;
   let response;
   for (let attempt = 1; ; attempt++) {
@@ -48,7 +48,7 @@ export async function claimAndWait({ client, key, projectSetup, idempotencyKey, 
         error.environment = await getEnvironment(client, error.environmentId);
       }
     } catch (lookupError) {
-      log.warning(`Could not read details for the failed preview: ${lookupError.message}`);
+      log.warning(`Could not read details for the failed preview: ${redact(lookupError?.message ?? lookupError, secrets)}`);
     }
     throw error;
   }
@@ -74,7 +74,7 @@ export async function claimAndWait({ client, key, projectSetup, idempotencyKey, 
     if (now() >= deadline) {
       throw Object.assign(
         new DriftverkError(`Preview wake timed out after ${Math.round(timeoutMs / 60_000 * 100) / 100} minutes (state: ${env.state ?? 'unknown'})`),
-        { environmentId },
+        { environmentId, environment: env },
       );
     }
     await sleep(POLL_INTERVAL_MS);
@@ -128,7 +128,7 @@ export async function run({ inputs, context, octokit, fetch, sleep, now, log }) 
     } else {
       const { environmentId, url } = await claimAndWait({
         client, key, projectSetup: inputs.projectSetup, idempotencyKey: `preview-claim-${suffix}`,
-        timeoutMs: inputs.timeoutMs, sleep, now, log,
+        timeoutMs: inputs.timeoutMs, sleep, now, log, secrets,
       });
       Object.assign(result, { outcome: 'ready', environmentId, url });
     }

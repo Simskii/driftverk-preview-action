@@ -37521,9 +37521,13 @@ function environmentDetails(env) {
 }
 
 // A public URL from a GET environment record (preview_urls is an array of {port, url}).
+// Only ports in public_ports are public; an unlisted preview_port requires a signed grant.
 function environmentPublicUrl(env) {
-  if (!Array.isArray(env?.preview_urls)) return '';
-  return env.preview_urls.find(entry => entry?.url)?.url ?? '';
+  if (!Array.isArray(env?.preview_urls) || !Array.isArray(env?.public_ports)) return '';
+  const publicPorts = new Set(env.public_ports);
+  const publicUrls = env.preview_urls.filter(entry => entry?.url && publicPorts.has(entry.port));
+  const main = env.preview_port != null ? publicUrls.find(entry => entry.port === env.preview_port) : null;
+  return main?.url ?? publicUrls[0]?.url ?? '';
 }
 
 ;// CONCATENATED MODULE: ./src/comment.js
@@ -37603,7 +37607,7 @@ function parseTimeoutMinutes(value) {
   return minutes;
 }
 
-async function claimAndWait({ client, key, projectSetup, idempotencyKey, timeoutMs, sleep, now, log }) {
+async function claimAndWait({ client, key, projectSetup, idempotencyKey, timeoutMs, sleep, now, log, secrets = [] }) {
   const claimPath = `/v1/project-setups/${encodeURIComponent(projectSetup)}/prepared-preview/claim`;
   let response;
   for (let attempt = 1; ; attempt++) {
@@ -37626,7 +37630,7 @@ async function claimAndWait({ client, key, projectSetup, idempotencyKey, timeout
         error.environment = await getEnvironment(client, error.environmentId);
       }
     } catch (lookupError) {
-      log.warning(`Could not read details for the failed preview: ${lookupError.message}`);
+      log.warning(`Could not read details for the failed preview: ${redact(lookupError?.message ?? lookupError, secrets)}`);
     }
     throw error;
   }
@@ -37652,7 +37656,7 @@ async function claimAndWait({ client, key, projectSetup, idempotencyKey, timeout
     if (now() >= deadline) {
       throw Object.assign(
         new DriftverkError(`Preview wake timed out after ${Math.round(timeoutMs / 60_000 * 100) / 100} minutes (state: ${env.state ?? 'unknown'})`),
-        { environmentId },
+        { environmentId, environment: env },
       );
     }
     await sleep(POLL_INTERVAL_MS);
@@ -37706,7 +37710,7 @@ async function run({ inputs, context, octokit, fetch, sleep, now, log }) {
     } else {
       const { environmentId, url } = await claimAndWait({
         client, key, projectSetup: inputs.projectSetup, idempotencyKey: `preview-claim-${suffix}`,
-        timeoutMs: inputs.timeoutMs, sleep, now, log,
+        timeoutMs: inputs.timeoutMs, sleep, now, log, secrets,
       });
       Object.assign(result, { outcome: 'ready', environmentId, url });
     }
