@@ -38426,6 +38426,7 @@ const CLEANUP_PENDING_RETRIES = 12;
 const CLEANUP_PENDING_DELAY_MS = 5_000;
 const FAILED_STATES = new Set(['failed', 'degraded', 'deleted']);
 const CUSTOM_KEY_RE = /^[a-z0-9-]{1,63}$/;
+const ALIAS_RE = /^[a-z0-9](?:[a-z0-9-]{0,55}[a-z0-9])?$/;
 
 function previewKey(repositoryId, prNumber) {
   const key = `gh-${repositoryId}-pr-${prNumber}`;
@@ -38441,6 +38442,18 @@ function parseKey(value) {
     throw new Error(`Invalid key "${key}": use lowercase letters, digits, and hyphens (max 63 characters)`);
   }
   return key;
+}
+
+function parseAlias(value) {
+  if (value === undefined || value === null) return '';
+  const alias = String(value).trim();
+  if (!alias) return '';
+  if (!ALIAS_RE.test(alias)) {
+    throw new Error(
+      `Invalid alias "${alias}": use 1-57 lowercase letters, digits, or hyphens, and do not start or end with a hyphen`,
+    );
+  }
+  return alias;
 }
 
 function parseKeys(value) {
@@ -38550,13 +38563,15 @@ async function readEnvironmentDetails({ client, environmentId, key, projectSetup
 }
 
 async function claimAndWait({
-  client, key, projectSetup, idempotencyKey, timeoutMs, sequence, revision, sleep, now, log, secrets = [],
+  client, key, projectSetup, idempotencyKey, timeoutMs, sequence, revision, alias, sleep, now, log, secrets = [],
 }) {
+  const parsedAlias = parseAlias(alias);
   const deadline = now() + timeoutMs;
   const claimPath = `/v1/project-setups/${encodeURIComponent(projectSetup)}/prepared-preview/claim`;
   const claimBody = { name: key };
   if (sequence != null) claimBody.sequence = sequence;
   if (revision) claimBody.revision = revision;
+  if (parsedAlias) claimBody.alias = parsedAlias;
 
   log.info('phase: claim');
   let response;
@@ -38583,6 +38598,9 @@ async function claimAndWait({
       response.json.error.message || 'A newer preview run has already claimed this preview',
       { status: 409, code: 'preview_superseded' },
     );
+  }
+  if (response.status === 409 && response.json?.error?.code === 'preview_alias_in_use') {
+    throw apiError('Claiming preview', response);
   }
   if (response.status === 409 && response.json?.error?.code === 'preview_failed') {
     const error = new DriftverkError(response.json.error.message || 'The preview environment failed', { status: 409, code: 'preview_failed' });
@@ -38821,6 +38839,7 @@ async function run({ inputs, context, octokit, fetch, sleep, now, log, setSecret
     }
 
     key = customKey || previewKey(context.payload.repository?.id, pr.number);
+    let alias = customOperation === 'up' ? parseAlias(inputs.alias) : '';
     const client = createClient({ apiUrl: inputs.apiUrl, apiKey, fetch });
 
     const needsPrRead = Boolean(pr) && (!customOperation || (customOperation === 'up' && !customRef));
@@ -38834,6 +38853,7 @@ async function run({ inputs, context, octokit, fetch, sleep, now, log, setSecret
 
     const operation = customOperation || (current?.state === 'closed' ? 'down' : 'up');
     if (operation === 'up') {
+      if (!customOperation) alias = parseAlias(inputs.alias);
       headSha = customRef
         ? await resolveRef({ octokit, owner, repo, ref: customRef, log })
         : (current?.head?.sha ?? '');
@@ -38872,6 +38892,7 @@ async function run({ inputs, context, octokit, fetch, sleep, now, log, setSecret
         timeoutMs: inputs.timeoutMs,
         sequence: hasCommand ? sequence : null,
         revision: (hasCommand || Boolean(customRef)) ? headSha : '',
+        alias,
         sleep,
         now,
         log,
@@ -39009,6 +39030,7 @@ async function main() {
         timeoutMs: parseTimeoutMinutes(getInput('timeout') || '12') * 60_000,
         key: getInput('key'),
         keys: getInput('keys'),
+        alias: getInput('alias'),
         ref: getInput('ref'),
         operation: getInput('operation'),
         command: getInput('command'),
