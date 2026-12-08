@@ -1,5 +1,5 @@
 name: Driftverk Preview
-description: Claim a Driftverk prepared preview for a pull request or branch, optionally run an update command inside it, report its URLs, and delete it when done.
+description: Claim a Driftverk prepared preview for a pull request or branch, optionally run an update command inside it, report its URLs, renew active leases, and delete it when done.
 author: Driftverk
 branding:
   icon: package
@@ -10,8 +10,9 @@ inputs:
     description: Driftverk preview automation API key. Store it as a secret. Required unless skip-if-missing-key is true. Cleanup needs the delete scope.
     required: false
   project-setup:
-    description: Driftverk project setup ID to claim the prepared preview from.
-    required: true
+    description: Driftverk project setup ID to claim the prepared preview from. Required for up and down; optional filter for keep-alive.
+    required: false
+    default: ""
   api-url:
     description: Driftverk control-plane origin, for example https://app.driftverk.com (an origin only, no trailing path).
     required: false
@@ -21,19 +22,23 @@ inputs:
     required: false
     default: "12"
   github-token:
-    description: Token used to read the pull request, resolve a non-SHA ref (needs contents read), resolve optional workflow artifacts (needs actions read), and write the sticky comment (needs pull-requests write).
+    description: Token used to read or list pull requests (needs pull-requests read), resolve a non-SHA ref (needs contents read), resolve optional workflow artifacts (needs actions read), and write the sticky comment (needs pull-requests write).
     required: false
     default: ${{ github.token }}
   key:
     description: Optional preview key. Defaults to gh-<repoId>-pr-<number> on pull_request events. Lowercase letters, digits, and hyphens (max 63 characters). Today the control plane only accepts keys of the form gh-<repoId>-pr-<number>.
     required: false
     default: ""
+  keys:
+    description: Optional newline-separated extra preview keys to renew when operation is keep-alive (in addition to open non-fork pull requests). Each key must use lowercase letters, digits, and hyphens (max 63 characters).
+    required: false
+    default: ""
   ref:
-    description: Optional commit SHA or git ref to deploy. Defaults to the pull request head SHA. Non-SHA refs are resolved to a full commit SHA via the GitHub API (requires contents read). Not needed when operation is down.
+    description: Optional commit SHA or git ref to deploy. Defaults to the pull request head SHA. Non-SHA refs are resolved to a full commit SHA via the GitHub API (requires contents read). Not needed when operation is down or keep-alive.
     required: false
     default: ""
   operation:
-    description: Optional preview operation (up or down). Without it, pull request state decides (open -> up, closed -> down). Required outside pull_request events.
+    description: Optional preview operation (up, down, or keep-alive). Without it, pull request state decides (open -> up, closed -> down). Required outside pull_request events.
     required: false
     default: ""
   command:
@@ -91,7 +96,15 @@ outputs:
   error:
     description: Redacted error message on failure. Empty on success.
   status:
-    description: Result status (ready, deleted, absent, skipped, superseded, or failed).
+    description: Result status (ready, deleted, absent, renewed, skipped, superseded, or failed).
+  renewed:
+    description: Number of preview leases renewed when operation is keep-alive. Empty for other operations.
+  skipped:
+    description: Number of preview targets skipped when operation is keep-alive. Empty for other operations.
+  failed:
+    description: Number of preview targets that failed to renew when operation is keep-alive. Empty for other operations.
+  keep-alive-summary:
+    description: JSON object with renewed, skipped, and failed key arrays when operation is keep-alive. Empty for other operations.
 
 runs:
   using: node24

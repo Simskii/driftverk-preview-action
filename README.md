@@ -4,8 +4,9 @@ A GitHub Action that manages Driftverk preview environments for pull requests or
 
 - On an open pull request (`opened`, `synchronize`, `reopened`) — or with `operation: up` — it claims a prepared preview from a Driftverk project setup, waits until the environment is running, optionally checks out the target commit and runs an update command inside the environment (with optional GitHub Actions artifact URL handoff), and posts a sticky comment on pull requests with the preview URLs.
 - On a closed pull request — or with `operation: down` — it finds the preview environment and deletes it.
+- On a schedule or manual run with `operation: keep-alive`, it renews the leases of existing claimed previews for all open non-fork pull requests plus any extra keys in `keys`.
 
-The action is bundled into `dist/`, so it runs without `npm install` on the runner. It covers claiming, waiting, updating the environment, commenting, and cleanup. It does not cover scheduled reconcile, one-time seeding, or installing the Driftverk CLI.
+The action is bundled into `dist/`, so it runs without `npm install` on the runner. It covers claiming, waiting, updating the environment, commenting, lease renewal (`keep-alive`), and cleanup. It does not cover one-time seeding or installing the Driftverk CLI.
 
 ## Usage
 
@@ -98,18 +99,47 @@ jobs:
           echo "All public URLs: ${{ steps.preview.outputs.urls }}"
 ```
 
+### Keeping preview leases alive
+
+Use `operation: keep-alive` on a `schedule` (and/or `workflow_dispatch`) to renew leases for existing claimed previews without a `pull_request` event. It automatically includes every open non-fork pull request in the repository (`gh-<repoId>-pr-<number>`) plus any optional newline-separated extra preview keys in `keys`. It never starts or recreates environments.
+
+```yaml
+name: Driftverk preview keep-alive
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  keep-alive:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: Simskii/driftverk-preview-action@v1
+        with:
+          api-key: ${{ secrets.DRIFTVERK_API_KEY }}
+          operation: keep-alive
+          keys: |
+            acme-staging
+```
+
 ## Inputs
 
 | Input | Required | Default | Description |
 | --- | --- | --- | --- |
-| `api-key` | no* | | Driftverk preview automation API key. Required unless `skip-if-missing-key` is `true`. Cleanup needs the `delete` scope. |
-| `project-setup` | yes | | Driftverk project setup ID. |
+| `api-key` | no* | | Driftverk preview automation API key. Required unless `skip-if-missing-key` is `true`. Cleanup needs the `delete` scope; `keep-alive` needs the `write` scope. |
+| `project-setup` | no* | `""` | Driftverk project setup ID. Required for `up` and `down`; optional filter for `keep-alive`. |
 | `api-url` | no | `https://app.driftverk.com` | Control-plane origin. An origin only, no trailing path. |
 | `timeout` | no | `12` | Overall timeout in **minutes** covering claim, wake, and `command`. A plain number means minutes; `12m` is also accepted. |
-| `github-token` | no | `${{ github.token }}` | Reads the pull request, resolves a non-SHA `ref` (needs `contents: read`), resolves optional workflow artifacts (needs `actions: read`), and writes the sticky comment (needs `pull-requests: write`). |
+| `github-token` | no | `${{ github.token }}` | Reads or lists pull requests (`pull-requests: read`), resolves a non-SHA `ref` (`contents: read`), resolves optional workflow artifacts (`actions: read`), and writes the sticky comment (`pull-requests: write`). |
 | `key` | no | `""` | Custom preview key. Defaults to `gh-<repoId>-pr-<number>` on `pull_request` events. Must use lowercase letters, digits, and hyphens (max 63 characters). Today the control plane only accepts `gh-<repoId>-pr-<n>` keys (use a synthetic positive `<n>` for branch previews until other formats are supported). |
-| `ref` | no | `""` | Commit SHA or git ref (branch, tag, short SHA) to deploy. Defaults to the pull request head SHA. Non-SHA refs are resolved to a full lowercase commit SHA via the GitHub API (`contents: read`). Not needed when `operation` is `down`. |
-| `operation` | no | `""` | `up` or `down`. Without it, pull request state decides (`open` → `up`, `closed` → `down`). Required outside `pull_request` events. |
+| `keys` | no | `""` | Optional newline-separated extra preview keys to renew when `operation` is `keep-alive` (in addition to open non-fork pull requests). Blank lines are ignored, each key is trimmed and validated with the same rule as `key`, and duplicates are removed while preserving order. |
+| `ref` | no | `""` | Commit SHA or git ref (branch, tag, short SHA) to deploy. Defaults to the pull request head SHA. Non-SHA refs are resolved to a full lowercase commit SHA via the GitHub API (`contents: read`). Not needed when `operation` is `down` or `keep-alive`. |
+| `operation` | no | `""` | `up`, `down`, or `keep-alive`. Without it, pull request state decides (`open` → `up`, `closed` → `down`). Required outside `pull_request` events. |
 | `command` | no | `""` | Trusted shell command run as `root` inside the environment from its workspace (`workspace_path` or `repo-dir`) after checking out the target commit. |
 | `repo-dir` | no | `""` | Absolute path (starting with `/`) inside the environment to run `command` in. Overrides `workspace_path`. |
 | `artifact-id` | no | `""` | Numeric GitHub Actions artifact ID whose signed download URL is resolved right before `command` runs and exported via `artifact-env`. Wins over `artifact-name` if both are set. Requires `command`. |
@@ -130,7 +160,11 @@ jobs:
 | `urls` | JSON object mapping public port numbers to their `https` preview URLs (for example `{"4000":"https://...","8080":"https://..."}`). Empty string when no public port URLs are available, on skip/supersede/failure, and after cleanup. |
 | `environment-id` | Driftverk environment ID when available (set on both `up` and `down`). Empty string when not available. |
 | `error` | Redacted error message on failure. Empty on success. |
-| `status` | Result status: `ready`, `deleted`, `absent`, `skipped`, `superseded`, or `failed`. |
+| `status` | Result status: `ready`, `deleted`, `absent`, `renewed`, `skipped`, `superseded`, or `failed`. |
+| `renewed` | Number of preview leases renewed when `operation` is `keep-alive`. Empty for other operations. |
+| `skipped` | Number of preview targets skipped when `operation` is `keep-alive`. Empty for other operations. |
+| `failed` | Number of preview targets that failed to renew when `operation` is `keep-alive`. Empty for other operations. |
+| `keep-alive-summary` | JSON object `{"renewed":[...],"skipped":[...],"failed":[...]}` of keys when `operation` is `keep-alive`. Empty for other operations. |
 
 ## How it works
 
@@ -143,6 +177,8 @@ When reading from a pull request, the action re-reads it from the GitHub API so 
 **Claim, wait, and update** (pull request is open): the action claims a prepared preview for the key and polls the environment every 2 seconds until it is `running` with no active operation. Each lifecycle phase (`claim`, `wait-poll`, `artifact-list`/`artifact-lookup`, `execution-create`, `execution-poll`, `cleanup`) is logged, and transient network errors during claim, wait-poll, and execution are retried with short backoff (preserving `Idempotency-Key`). When `command` is set, the claim includes `sequence` (`GITHUB_RUN_ID`) and `revision` (the PR head SHA); if a newer run supersedes this run (`409 preview_superseded`), the action logs a notice, sets `status=superseded`, leaves the comment unchanged, and exits 0. When `artifact-id` or `artifact-name` is set, the action resolves a short-lived signed download URL right after claim+wait (using `actions: read`), masks it as a secret, and exports it as `artifact-env` inside the update script right before `sh -c`. Otherwise it checks out the PR head SHA in the environment's `workspace_path` (or `repo-dir`), verifies `HEAD`, and runs `command` via `sh -c` as `root` with the remaining timeout.
 
 **Cleanup** (pull request is closed): the action looks up the environment for the key and project setup and requests its deletion. Deletion is asynchronous; if no environment exists, cleanup succeeds with `status=absent`.
+
+**Keep-alive** (`operation: keep-alive`): the action lists all open non-fork pull requests via the GitHub API (paginated), builds `gh-<repository id>-pr-<number>` keys, appends any extra keys from `keys`, and deduplicates while preserving order. When there are no targets it logs a notice and succeeds. Otherwise it resolves each key to its existing Driftverk environment (optionally filtered by `project-setup`) and calls `POST /v1/environments/:id/keep-alive` with a unique `Idempotency-Key` per renewal (retrying transient network errors). Missing environments, `404`, and `409` responses are skipped; other errors are recorded as failed while remaining keys continue. Outputs report `renewed`, `skipped`, `failed`, and `keep-alive-summary`, and the run fails at the end if any key failed.
 
 On failure (claim errors, wait timeouts, artifact lookup failures, HTTP errors after claim, or command failures/timeouts), the `error` output, job log, and pull request comment include redacted Driftverk environment details (`error_message`, `blocked_reason`, `last_failed_operation`) and, for nonzero command exits, a redacted tail of the last ~10 lines of command output. API keys, GitHub tokens, signed artifact URLs, bearer credentials, and URLs are always redacted.
 

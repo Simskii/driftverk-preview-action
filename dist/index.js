@@ -37806,14 +37806,29 @@ async function listEnvironments(client, { phase } = {}) {
   return environments;
 }
 
-// Returns the live environment claimed with this key for this project setup, or null.
-async function findPreviewEnvironment(client, { key, projectSetup, phase }) {
-  const matches = (await listEnvironments(client, { phase })).filter(env =>
-    env.preview_claim_key === key && env.preview_template_id === projectSetup && env.state !== 'deleted');
+// Returns the live environment claimed with this key (optionally scoped to a project setup), or null.
+function matchPreviewEnvironment(environments, { key, projectSetup } = {}) {
+  const matches = environments.filter(env =>
+    env.preview_claim_key === key
+    && (!projectSetup || env.preview_template_id === projectSetup)
+    && env.state !== 'deleted');
   if (matches.length > 1) {
     throw new DriftverkError(`Found ${matches.length} environments for preview ${key}; expected at most one`);
   }
   return matches[0] ?? null;
+}
+
+// Returns the live environment claimed with this key for this project setup, or null.
+async function findPreviewEnvironment(client, { key, projectSetup, phase }) {
+  const environments = await listEnvironments(client, { phase });
+  return matchPreviewEnvironment(environments, { key, projectSetup });
+}
+
+async function keepAliveEnvironment(client, id, { idempotencyKey, phase = 'keep-alive' } = {}) {
+  return client.request('POST', `/v1/environments/${encodeURIComponent(id)}/keep-alive`, {
+    idempotencyKey,
+    phase,
+  });
 }
 
 async function getEnvironment(client, id, { phase } = {}) {
@@ -38215,8 +38230,189 @@ async function resolveArtifactUrl({
   return artifactURL;
 }
 
+// EXTERNAL MODULE: external "node:crypto"
+var external_node_crypto_ = __nccwpck_require__(7598);
+;// CONCATENATED MODULE: ./src/keep-alive.js
+// Lease renewal for open same-repo PR previews and optional extra preview keys.
+
+
+
+
+
+function isSameRepoPullRequest(pr, owner, repo) {
+  const headRepo = pr?.head?.repo;
+  if (!headRepo) return false;
+  const baseRepo = pr?.base?.repo;
+  if (headRepo.id != null && baseRepo?.id != null) {
+    return headRepo.id === baseRepo.id;
+  }
+  const headName = typeof headRepo.full_name === 'string' ? headRepo.full_name.toLowerCase() : '';
+  const baseName = typeof baseRepo?.full_name === 'string'
+    ? baseRepo.full_name.toLowerCase()
+    : (owner && repo ? `${owner}/${repo}`.toLowerCase() : '');
+  return Boolean(headName && baseName && headName === baseName);
+}
+
+async function resolveRepositoryId({ context, octokit, owner, repo, fallbackRepoId }) {
+  const fromContext = context?.payload?.repository?.id ?? context?.repositoryId;
+  if (fromContext !== undefined && fromContext !== null && String(fromContext).trim() !== '') {
+    return fromContext;
+  }
+  if (typeof octokit?.rest?.repos?.get === 'function' && owner && repo) {
+    const { data } = await octokit.rest.repos.get({ owner, repo });
+    if (data?.id !== undefined && data?.id !== null) return data.id;
+  }
+  if (fallbackRepoId !== undefined && fallbackRepoId !== null && String(fallbackRepoId).trim() !== '') {
+    return fallbackRepoId;
+  }
+  throw new Error('Could not determine repository ID for open pull request keys');
+}
+
+async function listOpenPullRequestKeys({ octokit, context, owner, repo, previewKey }) {
+  if (!owner || !repo) {
+    throw new Error('Cannot list open pull requests for keep-alive: repository context is missing');
+  }
+  if (typeof octokit?.paginate !== 'function' || typeof octokit?.rest?.pulls?.list !== 'function') {
+    throw new Error('GitHub API client is unavailable to list open pull requests');
+  }
+  const openPulls = await octokit.paginate(octokit.rest.pulls.list, {
+    owner,
+    repo,
+    state: 'open',
+    per_page: 100,
+  });
+  const sameRepoPulls = (Array.isArray(openPulls) ? openPulls : []).filter(pr => isSameRepoPullRequest(pr, owner, repo));
+  if (sameRepoPulls.length === 0) return [];
+  const repositoryId = await resolveRepositoryId({
+    context,
+    octokit,
+    owner,
+    repo,
+    fallbackRepoId: sameRepoPulls[0]?.base?.repo?.id,
+  });
+  return sameRepoPulls.map(pr => previewKey(repositoryId, pr.number));
+}
+
+async function runKeepAlive({
+  client, projectSetup, extraKeys = [], context, octokit, owner, repo, timeoutMs, sleep, now, log, secrets = [], previewKey,
+}) {
+  const prKeys = await listOpenPullRequestKeys({ octokit, context, owner, repo, previewKey });
+  const targets = [];
+  const seen = new Set();
+  for (const key of [...prKeys, ...extraKeys]) {
+    if (!seen.has(key)) {
+      seen.add(key);
+      targets.push(key);
+    }
+  }
+
+  const renewed = [];
+  const skipped = [];
+  const failed = [];
+
+  if (targets.length === 0) {
+    log.notice('No preview targets found for keep-alive');
+    return {
+      outcome: 'renewed',
+      url: '',
+      urls: '',
+      environmentId: '',
+      error: '',
+      renewed: 0,
+      skipped: 0,
+      failed: 0,
+      keepAliveSummary: JSON.stringify({ renewed, skipped, failed }),
+    };
+  }
+
+  const deadline = typeof timeoutMs === 'number' && timeoutMs > 0 ? now() + timeoutMs : undefined;
+  log.info('phase: keep-alive');
+  const environments = await withNetworkRetry({
+    phase: 'keep-alive',
+    deadline,
+    sleep,
+    now,
+    log,
+    fn: () => listEnvironments(client, { phase: 'keep-alive' }),
+  });
+
+  const runId = context?.runId ?? 0;
+  const runAttempt = context?.runAttempt ?? 1;
+
+  for (const key of targets) {
+    let env;
+    try {
+      env = matchPreviewEnvironment(environments, { key, projectSetup });
+    } catch (error) {
+      const msg = redact(error?.message ?? error, secrets);
+      failed.push(key);
+      log.error(`keep-alive ${key}: failed (${msg})`);
+      continue;
+    }
+
+    const environmentId = env?.id ?? env?.environment_id ?? '';
+    if (!environmentId) {
+      skipped.push(key);
+      log.info(`keep-alive ${key}: skipped (no environment)`);
+      continue;
+    }
+
+    const idempotencyKey = `preview-keep-alive-${runId}-${runAttempt}-${encodeURIComponent(key)}-${(0,external_node_crypto_.randomUUID)()}`;
+    let response;
+    try {
+      response = await withNetworkRetry({
+        phase: 'keep-alive',
+        deadline,
+        sleep,
+        now,
+        log,
+        fn: () => keepAliveEnvironment(client, environmentId, { idempotencyKey, phase: 'keep-alive' }),
+      });
+    } catch (error) {
+      const msg = redact(error?.message ?? error, secrets);
+      failed.push(key);
+      log.error(`keep-alive ${key}: failed (${msg})`);
+      continue;
+    }
+
+    if (response.ok) {
+      const expiresAt = response.json?.data?.expires_at ?? '';
+      renewed.push(key);
+      log.info(expiresAt
+        ? `keep-alive ${key}: renewed (expires ${expiresAt})`
+        : `keep-alive ${key}: renewed`);
+    } else if (response.status === 404 || response.status === 409) {
+      const reason = response.json?.error?.code || response.json?.error?.message || `HTTP ${response.status}`;
+      skipped.push(key);
+      log.info(`keep-alive ${key}: skipped (${redact(reason, secrets)})`);
+    } else {
+      const err = apiError('Renewing preview lease', response);
+      const msg = redact(err.message, secrets);
+      failed.push(key);
+      log.error(`keep-alive ${key}: failed (${msg})`);
+    }
+  }
+
+  const keepAliveSummary = JSON.stringify({ renewed, skipped, failed });
+  const error = failed.length > 0
+    ? `Keep-alive failed for ${failed.length} preview${failed.length === 1 ? '' : 's'}: ${failed.join(', ')}`
+    : '';
+  return {
+    outcome: failed.length > 0 ? 'failed' : 'renewed',
+    url: '',
+    urls: '',
+    environmentId: '',
+    error,
+    renewed: renewed.length,
+    skipped: skipped.length,
+    failed: failed.length,
+    keepAliveSummary,
+  };
+}
+
 ;// CONCATENATED MODULE: ./src/preview.js
 // Core claim / wait / command / cleanup flow. Everything external (fetch, time, GitHub) is injected.
+
 
 
 
@@ -38247,11 +38443,28 @@ function parseKey(value) {
   return key;
 }
 
+function parseKeys(value) {
+  if (value === undefined || value === null) return [];
+  const lines = Array.isArray(value) ? value : String(value).split(/\r?\n/);
+  const keys = [];
+  const seen = new Set();
+  for (const line of lines) {
+    const trimmed = String(line ?? '').trim();
+    if (!trimmed) continue;
+    const key = parseKey(trimmed);
+    if (!seen.has(key)) {
+      seen.add(key);
+      keys.push(key);
+    }
+  }
+  return keys;
+}
+
 function parseOperation(value) {
   if (value === undefined || value === null || String(value).trim() === '') return '';
   const normalized = String(value).trim().toLowerCase();
-  if (normalized === 'up' || normalized === 'down') return normalized;
-  throw new Error(`Invalid operation "${value}": use up or down`);
+  if (normalized === 'up' || normalized === 'down' || normalized === 'keep-alive') return normalized;
+  throw new Error(`Invalid operation "${value}": use up, down, or keep-alive`);
 }
 
 function formatUrlsOutput(links = []) {
@@ -38484,6 +38697,70 @@ async function run({ inputs, context, octokit, fetch, sleep, now, log, setSecret
 
   const pr = context?.payload?.pull_request;
   const { owner, repo } = readRepo(context);
+
+  let customOperation = '';
+  try {
+    customOperation = parseOperation(inputs.operation);
+  } catch (error) {
+    result.error = redact(error?.message ?? error, secrets);
+    return result;
+  }
+
+  if (customOperation === 'keep-alive') {
+    const emptySummary = JSON.stringify({ renewed: [], skipped: [], failed: [] });
+    let extraKeys = [];
+    try {
+      extraKeys = parseKeys(inputs.keys);
+    } catch (error) {
+      return {
+        ...result,
+        error: redact(error?.message ?? error, secrets),
+        renewed: 0,
+        skipped: 0,
+        failed: 0,
+        keepAliveSummary: emptySummary,
+      };
+    }
+    if (!apiKey) {
+      return {
+        ...result,
+        error: 'Input required and not supplied: api-key',
+        renewed: 0,
+        skipped: 0,
+        failed: 0,
+        keepAliveSummary: emptySummary,
+      };
+    }
+    try {
+      const client = createClient({ apiUrl: inputs.apiUrl, apiKey, fetch });
+      const projectSetup = String(inputs.projectSetup ?? '').trim();
+      return await runKeepAlive({
+        client,
+        projectSetup,
+        extraKeys,
+        context,
+        octokit,
+        owner,
+        repo,
+        timeoutMs: inputs.timeoutMs,
+        sleep,
+        now,
+        log,
+        secrets,
+        previewKey,
+      });
+    } catch (error) {
+      return {
+        ...result,
+        error: redact(error?.message ?? error, secrets),
+        renewed: 0,
+        skipped: 0,
+        failed: 0,
+        keepAliveSummary: emptySummary,
+      };
+    }
+  }
+
   if (pr && pr.head?.repo?.full_name !== `${owner}/${repo}`) {
     log.notice('Skipping Driftverk preview for a pull request from a fork');
     result.outcome = 'skipped';
@@ -38491,11 +38768,9 @@ async function run({ inputs, context, octokit, fetch, sleep, now, log, setSecret
   }
 
   let customKey = '';
-  let customOperation = '';
   const customRef = String(inputs.ref ?? '').trim();
   try {
     customKey = parseKey(inputs.key);
-    customOperation = parseOperation(inputs.operation);
   } catch (error) {
     result.error = redact(error?.message ?? error, secrets);
     return result;
@@ -38518,6 +38793,12 @@ async function run({ inputs, context, octokit, fetch, sleep, now, log, setSecret
 
   if (!apiKey) {
     result.error = 'Input required and not supplied: api-key';
+    return result;
+  }
+
+  const projectSetup = String(inputs.projectSetup ?? '').trim();
+  if (!projectSetup) {
+    result.error = 'Input required and not supplied: project-setup';
     return result;
   }
 
@@ -38565,7 +38846,7 @@ async function run({ inputs, context, octokit, fetch, sleep, now, log, setSecret
 
     if (operation === 'down') {
       const { environmentId, deleted } = await cleanup({
-        client, key, projectSetup: inputs.projectSetup, idempotencyKey: `preview-down-${suffix}`, log, secrets,
+        client, key, projectSetup, idempotencyKey: `preview-down-${suffix}`, log, secrets,
       });
       Object.assign(result, { outcome: deleted ? 'deleted' : 'absent', environmentId });
     } else {
@@ -38586,7 +38867,7 @@ async function run({ inputs, context, octokit, fetch, sleep, now, log, setSecret
       const claimed = await claimAndWait({
         client,
         key,
-        projectSetup: inputs.projectSetup,
+        projectSetup,
         idempotencyKey: `preview-claim-${suffix}`,
         timeoutMs: inputs.timeoutMs,
         sequence: hasCommand ? sequence : null,
@@ -38723,10 +39004,11 @@ async function main() {
       const inputs = {
         apiKey,
         githubToken,
-        projectSetup: getInput('project-setup', { required: true }),
+        projectSetup: getInput('project-setup'),
         apiUrl: getInput('api-url') || 'https://app.driftverk.com',
         timeoutMs: parseTimeoutMinutes(getInput('timeout') || '12') * 60_000,
         key: getInput('key'),
+        keys: getInput('keys'),
         ref: getInput('ref'),
         operation: getInput('operation'),
         command: getInput('command'),
@@ -38745,6 +39027,9 @@ async function main() {
       if (!context.runAttempt) context.runAttempt = Number(process.env.GITHUB_RUN_ATTEMPT || 1);
       if (!context.runId && process.env.GITHUB_RUN_ID) context.runId = Number(process.env.GITHUB_RUN_ID);
       if (!context.apiUrl && process.env.GITHUB_API_URL) context.apiUrl = process.env.GITHUB_API_URL;
+      if (!context.repositoryId && process.env.GITHUB_REPOSITORY_ID && /^[0-9]+$/.test(process.env.GITHUB_REPOSITORY_ID.trim())) {
+        context.repositoryId = Number(process.env.GITHUB_REPOSITORY_ID.trim());
+      }
       result = await run({
         inputs,
         context,
@@ -38765,6 +39050,10 @@ async function main() {
   setOutput('environment-id', result.environmentId);
   setOutput('error', result.error);
   setOutput('status', result.outcome);
+  setOutput('renewed', result.renewed === undefined ? '' : String(result.renewed));
+  setOutput('skipped', result.skipped === undefined ? '' : String(result.skipped));
+  setOutput('failed', result.failed === undefined ? '' : String(result.failed));
+  setOutput('keep-alive-summary', result.keepAliveSummary ?? '');
   if (result.outcome === 'failed') setFailed(result.error);
   else if (result.url) info(`Preview URL: ${result.url}`);
 }

@@ -10,6 +10,7 @@ import {
 import { FULL_SHA_RE, prepareUpdateCommand, runExecution } from './execution.js';
 import { parseArtifactConfig, resolveArtifactUrl } from './artifact.js';
 import { withNetworkRetry } from './network.js';
+import { runKeepAlive } from './keep-alive.js';
 
 export const POLL_INTERVAL_MS = 2_000;
 export const WAIT_PROGRESS_LOG_INTERVAL_MS = 30_000;
@@ -34,11 +35,28 @@ export function parseKey(value) {
   return key;
 }
 
+export function parseKeys(value) {
+  if (value === undefined || value === null) return [];
+  const lines = Array.isArray(value) ? value : String(value).split(/\r?\n/);
+  const keys = [];
+  const seen = new Set();
+  for (const line of lines) {
+    const trimmed = String(line ?? '').trim();
+    if (!trimmed) continue;
+    const key = parseKey(trimmed);
+    if (!seen.has(key)) {
+      seen.add(key);
+      keys.push(key);
+    }
+  }
+  return keys;
+}
+
 export function parseOperation(value) {
   if (value === undefined || value === null || String(value).trim() === '') return '';
   const normalized = String(value).trim().toLowerCase();
-  if (normalized === 'up' || normalized === 'down') return normalized;
-  throw new Error(`Invalid operation "${value}": use up or down`);
+  if (normalized === 'up' || normalized === 'down' || normalized === 'keep-alive') return normalized;
+  throw new Error(`Invalid operation "${value}": use up, down, or keep-alive`);
 }
 
 export function formatUrlsOutput(links = []) {
@@ -271,6 +289,70 @@ export async function run({ inputs, context, octokit, fetch, sleep, now, log, se
 
   const pr = context?.payload?.pull_request;
   const { owner, repo } = readRepo(context);
+
+  let customOperation = '';
+  try {
+    customOperation = parseOperation(inputs.operation);
+  } catch (error) {
+    result.error = redact(error?.message ?? error, secrets);
+    return result;
+  }
+
+  if (customOperation === 'keep-alive') {
+    const emptySummary = JSON.stringify({ renewed: [], skipped: [], failed: [] });
+    let extraKeys = [];
+    try {
+      extraKeys = parseKeys(inputs.keys);
+    } catch (error) {
+      return {
+        ...result,
+        error: redact(error?.message ?? error, secrets),
+        renewed: 0,
+        skipped: 0,
+        failed: 0,
+        keepAliveSummary: emptySummary,
+      };
+    }
+    if (!apiKey) {
+      return {
+        ...result,
+        error: 'Input required and not supplied: api-key',
+        renewed: 0,
+        skipped: 0,
+        failed: 0,
+        keepAliveSummary: emptySummary,
+      };
+    }
+    try {
+      const client = createClient({ apiUrl: inputs.apiUrl, apiKey, fetch });
+      const projectSetup = String(inputs.projectSetup ?? '').trim();
+      return await runKeepAlive({
+        client,
+        projectSetup,
+        extraKeys,
+        context,
+        octokit,
+        owner,
+        repo,
+        timeoutMs: inputs.timeoutMs,
+        sleep,
+        now,
+        log,
+        secrets,
+        previewKey,
+      });
+    } catch (error) {
+      return {
+        ...result,
+        error: redact(error?.message ?? error, secrets),
+        renewed: 0,
+        skipped: 0,
+        failed: 0,
+        keepAliveSummary: emptySummary,
+      };
+    }
+  }
+
   if (pr && pr.head?.repo?.full_name !== `${owner}/${repo}`) {
     log.notice('Skipping Driftverk preview for a pull request from a fork');
     result.outcome = 'skipped';
@@ -278,11 +360,9 @@ export async function run({ inputs, context, octokit, fetch, sleep, now, log, se
   }
 
   let customKey = '';
-  let customOperation = '';
   const customRef = String(inputs.ref ?? '').trim();
   try {
     customKey = parseKey(inputs.key);
-    customOperation = parseOperation(inputs.operation);
   } catch (error) {
     result.error = redact(error?.message ?? error, secrets);
     return result;
@@ -305,6 +385,12 @@ export async function run({ inputs, context, octokit, fetch, sleep, now, log, se
 
   if (!apiKey) {
     result.error = 'Input required and not supplied: api-key';
+    return result;
+  }
+
+  const projectSetup = String(inputs.projectSetup ?? '').trim();
+  if (!projectSetup) {
+    result.error = 'Input required and not supplied: project-setup';
     return result;
   }
 
@@ -352,7 +438,7 @@ export async function run({ inputs, context, octokit, fetch, sleep, now, log, se
 
     if (operation === 'down') {
       const { environmentId, deleted } = await cleanup({
-        client, key, projectSetup: inputs.projectSetup, idempotencyKey: `preview-down-${suffix}`, log, secrets,
+        client, key, projectSetup, idempotencyKey: `preview-down-${suffix}`, log, secrets,
       });
       Object.assign(result, { outcome: deleted ? 'deleted' : 'absent', environmentId });
     } else {
@@ -373,7 +459,7 @@ export async function run({ inputs, context, octokit, fetch, sleep, now, log, se
       const claimed = await claimAndWait({
         client,
         key,
-        projectSetup: inputs.projectSetup,
+        projectSetup,
         idempotencyKey: `preview-claim-${suffix}`,
         timeoutMs: inputs.timeoutMs,
         sequence: hasCommand ? sequence : null,

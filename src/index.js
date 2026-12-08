@@ -19,10 +19,11 @@ async function main() {
       const inputs = {
         apiKey,
         githubToken,
-        projectSetup: core.getInput('project-setup', { required: true }),
+        projectSetup: core.getInput('project-setup'),
         apiUrl: core.getInput('api-url') || 'https://app.driftverk.com',
         timeoutMs: parseTimeoutMinutes(core.getInput('timeout') || '12') * 60_000,
         key: core.getInput('key'),
+        keys: core.getInput('keys'),
         ref: core.getInput('ref'),
         operation: core.getInput('operation'),
         command: core.getInput('command'),
@@ -41,6 +42,9 @@ async function main() {
       if (!context.runAttempt) context.runAttempt = Number(process.env.GITHUB_RUN_ATTEMPT || 1);
       if (!context.runId && process.env.GITHUB_RUN_ID) context.runId = Number(process.env.GITHUB_RUN_ID);
       if (!context.apiUrl && process.env.GITHUB_API_URL) context.apiUrl = process.env.GITHUB_API_URL;
+      if (!context.repositoryId && process.env.GITHUB_REPOSITORY_ID && /^[0-9]+$/.test(process.env.GITHUB_REPOSITORY_ID.trim())) {
+        context.repositoryId = Number(process.env.GITHUB_REPOSITORY_ID.trim());
+      }
       result = await run({
         inputs,
         context,
@@ -61,6 +65,10 @@ async function main() {
   core.setOutput('environment-id', result.environmentId);
   core.setOutput('error', result.error);
   core.setOutput('status', result.outcome);
+  core.setOutput('renewed', result.renewed === undefined ? '' : String(result.renewed));
+  core.setOutput('skipped', result.skipped === undefined ? '' : String(result.skipped));
+  core.setOutput('failed', result.failed === undefined ? '' : String(result.failed));
+  core.setOutput('keep-alive-summary', result.keepAliveSummary ?? '');
   if (result.outcome === 'failed') core.setFailed(result.error);
   else if (result.url) core.info(`Preview URL: ${result.url}`);
 }

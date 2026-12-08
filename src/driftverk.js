@@ -66,14 +66,29 @@ export async function listEnvironments(client, { phase } = {}) {
   return environments;
 }
 
-// Returns the live environment claimed with this key for this project setup, or null.
-export async function findPreviewEnvironment(client, { key, projectSetup, phase }) {
-  const matches = (await listEnvironments(client, { phase })).filter(env =>
-    env.preview_claim_key === key && env.preview_template_id === projectSetup && env.state !== 'deleted');
+// Returns the live environment claimed with this key (optionally scoped to a project setup), or null.
+export function matchPreviewEnvironment(environments, { key, projectSetup } = {}) {
+  const matches = environments.filter(env =>
+    env.preview_claim_key === key
+    && (!projectSetup || env.preview_template_id === projectSetup)
+    && env.state !== 'deleted');
   if (matches.length > 1) {
     throw new DriftverkError(`Found ${matches.length} environments for preview ${key}; expected at most one`);
   }
   return matches[0] ?? null;
+}
+
+// Returns the live environment claimed with this key for this project setup, or null.
+export async function findPreviewEnvironment(client, { key, projectSetup, phase }) {
+  const environments = await listEnvironments(client, { phase });
+  return matchPreviewEnvironment(environments, { key, projectSetup });
+}
+
+export async function keepAliveEnvironment(client, id, { idempotencyKey, phase = 'keep-alive' } = {}) {
+  return client.request('POST', `/v1/environments/${encodeURIComponent(id)}/keep-alive`, {
+    idempotencyKey,
+    phase,
+  });
 }
 
 export async function getEnvironment(client, id, { phase } = {}) {
