@@ -1,5 +1,5 @@
-name: Driftverk PR Preview
-description: Claim a Driftverk prepared preview for a pull request, optionally run an update command inside it, report its URLs, and delete it when the pull request closes.
+name: Driftverk Preview
+description: Claim a Driftverk prepared preview for a pull request or branch, optionally run an update command inside it, report its URLs, and delete it when done.
 author: Driftverk
 branding:
   icon: package
@@ -21,9 +21,21 @@ inputs:
     required: false
     default: "12"
   github-token:
-    description: Token used to read the pull request, resolve optional workflow artifacts, and write the sticky comment. Needs pull-requests write (and actions read when using artifact inputs).
+    description: Token used to read the pull request, resolve a non-SHA ref (needs contents read), resolve optional workflow artifacts (needs actions read), and write the sticky comment (needs pull-requests write).
     required: false
     default: ${{ github.token }}
+  key:
+    description: Optional preview key. Defaults to gh-<repoId>-pr-<number> on pull_request events. Lowercase letters, digits, and hyphens (max 63 characters). Today the control plane only accepts keys of the form gh-<repoId>-pr-<number>.
+    required: false
+    default: ""
+  ref:
+    description: Optional commit SHA or git ref to deploy. Defaults to the pull request head SHA. Non-SHA refs are resolved to a full commit SHA via the GitHub API (requires contents read). Not needed when operation is down.
+    required: false
+    default: ""
+  operation:
+    description: Optional preview operation (up or down). Without it, pull request state decides (open -> up, closed -> down). Required outside pull_request events.
+    required: false
+    default: ""
   command:
     description: Optional trusted shell command to run as root inside the environment after checking out the pull request head commit.
     required: false
@@ -45,7 +57,7 @@ inputs:
     required: false
     default: PREVIEW_CLIENT_ARTIFACT_URL
   comment:
-    description: Whether to post or update the sticky pull request comment.
+    description: Whether to post or update the sticky pull request comment. Automatically skipped when running without a pull_request event.
     required: false
     default: "true"
   comment-marker:
@@ -72,8 +84,10 @@ inputs:
 outputs:
   url:
     description: Public preview URL when available. Empty when the environment has no public port URL, on skip/supersede, and after cleanup.
+  urls:
+    description: JSON object mapping public port numbers to their https preview URLs (for example {"4000":"https://...","8080":"https://..."}). Empty string when no public port URLs are available, on skip/supersede/failure, and after cleanup.
   environment-id:
-    description: Driftverk environment ID.
+    description: Driftverk environment ID when available (on both up and down). Empty string when not available.
   error:
     description: Redacted error message on failure. Empty on success.
   status:

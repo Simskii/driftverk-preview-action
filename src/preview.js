@@ -7,7 +7,7 @@ import {
 import {
   MARKER, commentBody, normalizeMarker, normalizeMarkerPrefix, parsePortLabels, safeUrl, upsertComment,
 } from './comment.js';
-import { prepareUpdateCommand, runExecution } from './execution.js';
+import { FULL_SHA_RE, prepareUpdateCommand, runExecution } from './execution.js';
 import { parseArtifactConfig, resolveArtifactUrl } from './artifact.js';
 import { withNetworkRetry } from './network.js';
 
@@ -16,11 +16,71 @@ export const WAIT_PROGRESS_LOG_INTERVAL_MS = 30_000;
 export const CLEANUP_PENDING_RETRIES = 12;
 export const CLEANUP_PENDING_DELAY_MS = 5_000;
 const FAILED_STATES = new Set(['failed', 'degraded', 'deleted']);
+const CUSTOM_KEY_RE = /^[a-z0-9-]{1,63}$/;
 
 export function previewKey(repositoryId, prNumber) {
   const key = `gh-${repositoryId}-pr-${prNumber}`;
   if (!/^gh-[0-9]+-pr-[1-9][0-9]*$/.test(key)) throw new Error(`Invalid preview key: ${key}`);
   return key;
+}
+
+export function parseKey(value) {
+  if (value === undefined || value === null) return '';
+  const key = String(value).trim();
+  if (!key) return '';
+  if (!CUSTOM_KEY_RE.test(key)) {
+    throw new Error(`Invalid key "${key}": use lowercase letters, digits, and hyphens (max 63 characters)`);
+  }
+  return key;
+}
+
+export function parseOperation(value) {
+  if (value === undefined || value === null || String(value).trim() === '') return '';
+  const normalized = String(value).trim().toLowerCase();
+  if (normalized === 'up' || normalized === 'down') return normalized;
+  throw new Error(`Invalid operation "${value}": use up or down`);
+}
+
+export function formatUrlsOutput(links = []) {
+  const map = {};
+  for (const entry of links) {
+    const port = Number(entry?.port);
+    const url = safeUrl(entry?.url);
+    if (!Number.isInteger(port) || port <= 0 || !url) continue;
+    map[String(port)] = url;
+  }
+  return Object.keys(map).length > 0 ? JSON.stringify(map) : '';
+}
+
+function readRepo(context) {
+  try {
+    const repo = context?.repo;
+    return { owner: repo?.owner ?? '', repo: repo?.repo ?? '' };
+  } catch {
+    return { owner: '', repo: '' };
+  }
+}
+
+export async function resolveRef({ octokit, owner, repo, ref, log }) {
+  if (FULL_SHA_RE.test(ref)) return ref;
+  if (!owner || !repo) {
+    throw new Error(`Could not resolve ref "${ref}": repository context is missing`);
+  }
+  if (typeof octokit?.rest?.repos?.getCommit !== 'function') {
+    throw new Error(`Could not resolve ref "${ref}": GitHub API client is unavailable`);
+  }
+  log?.info('phase: resolve-ref');
+  let data;
+  try {
+    ({ data } = await octokit.rest.repos.getCommit({ owner, repo, ref }));
+  } catch (error) {
+    throw new Error(`Could not resolve ref "${ref}": ${error?.message ?? error}`);
+  }
+  const sha = typeof data?.sha === 'string' ? data.sha.trim().toLowerCase() : '';
+  if (!FULL_SHA_RE.test(sha)) {
+    throw new Error(`Could not resolve ref "${ref}" to a valid commit SHA`);
+  }
+  return sha;
 }
 
 // A plain integer means minutes; "12m" is also accepted.
@@ -173,7 +233,7 @@ export async function cleanup({ client, key, projectSetup, idempotencyKey, log, 
     log.info(`No preview environment found for ${key}; nothing to delete`);
     return { environmentId: '', deleted: false };
   }
-  const environmentId = env.id ?? env.environment_id;
+  const environmentId = env.id ?? env.environment_id ?? '';
   const response = await client.request('DELETE', `/v1/environments/${encodeURIComponent(environmentId)}`, { idempotencyKey, phase: 'cleanup' });
   if (response.status === 404) {
     log.info(`Environment ${environmentId} is already gone`);
@@ -190,10 +250,10 @@ export async function cleanup({ client, key, projectSetup, idempotencyKey, log, 
   return { environmentId, deleted: true };
 }
 
-// Runs the action. Returns { outcome, url, environmentId, error }; never throws.
+// Runs the action. Returns { outcome, url, urls, environmentId, error }; never throws.
 export async function run({ inputs, context, octokit, fetch, sleep, now, log, setSecret = () => {} }) {
   const secrets = [inputs.apiKey, inputs.githubToken];
-  const result = { outcome: 'failed', url: '', environmentId: '', error: '' };
+  const result = { outcome: 'failed', url: '', urls: '', environmentId: '', error: '' };
 
   const apiKey = String(inputs.apiKey ?? '').trim();
   let skipIfMissingKey = false;
@@ -209,23 +269,46 @@ export async function run({ inputs, context, octokit, fetch, sleep, now, log, se
     return result;
   }
 
-  const pr = context.payload?.pull_request;
-  if (!pr) {
-    result.error = 'This action only runs on pull_request events';
-    return result;
-  }
-  const { owner, repo } = context.repo;
-  if (pr.head?.repo?.full_name !== `${owner}/${repo}`) {
+  const pr = context?.payload?.pull_request;
+  const { owner, repo } = readRepo(context);
+  if (pr && pr.head?.repo?.full_name !== `${owner}/${repo}`) {
     log.notice('Skipping Driftverk preview for a pull request from a fork');
     result.outcome = 'skipped';
     return result;
   }
+
+  let customKey = '';
+  let customOperation = '';
+  const customRef = String(inputs.ref ?? '').trim();
+  try {
+    customKey = parseKey(inputs.key);
+    customOperation = parseOperation(inputs.operation);
+  } catch (error) {
+    result.error = redact(error?.message ?? error, secrets);
+    return result;
+  }
+
+  if (!pr) {
+    if (!customKey && !customOperation && !customRef) {
+      result.error = 'This action only runs on pull_request events unless key, operation, and (for operation=up) ref inputs are provided';
+      return result;
+    }
+    const missing = [];
+    if (!customKey) missing.push('key');
+    if (!customOperation) missing.push('operation');
+    if (customOperation === 'up' && !customRef) missing.push('ref');
+    if (missing.length > 0) {
+      result.error = `Missing required ${missing.length === 1 ? 'input' : 'inputs'} without a pull_request event: ${missing.join(', ')}`;
+      return result;
+    }
+  }
+
   if (!apiKey) {
     result.error = 'Input required and not supplied: api-key';
     return result;
   }
 
-  let commentEnabled = true;
+  let commentEnabled = Boolean(pr);
   let commentMarker = MARKER;
   let commentMarkerPrefix = '';
   let commentTemplate = '';
@@ -235,19 +318,39 @@ export async function run({ inputs, context, octokit, fetch, sleep, now, log, se
   let key = '';
 
   try {
-    commentEnabled = parseBoolean(inputs.comment, true);
-    commentMarker = normalizeMarker(inputs.commentMarker);
-    commentMarkerPrefix = normalizeMarkerPrefix(inputs.commentMarkerPrefix);
-    commentTemplate = inputs.commentTemplate ?? '';
-    portLabels = parsePortLabels(inputs.portLabels);
+    if (pr) {
+      commentEnabled = parseBoolean(inputs.comment, true);
+      commentMarker = normalizeMarker(inputs.commentMarker);
+      commentMarkerPrefix = normalizeMarkerPrefix(inputs.commentMarkerPrefix);
+      commentTemplate = inputs.commentTemplate ?? '';
+      portLabels = parsePortLabels(inputs.portLabels);
+    }
 
-    key = previewKey(context.payload.repository?.id, pr.number);
+    key = customKey || previewKey(context.payload.repository?.id, pr.number);
     const client = createClient({ apiUrl: inputs.apiUrl, apiKey, fetch });
-    const { data: current } = await octokit.rest.pulls.get({ owner, repo, pull_number: pr.number });
-    headSha = current.head?.sha ?? '';
-    const suffix = `${context.runId}-${context.runAttempt}-${pr.number}`;
 
-    if (current.state === 'closed') {
+    const needsPrRead = Boolean(pr) && (!customOperation || (customOperation === 'up' && !customRef));
+    let current = null;
+    if (needsPrRead) {
+      if (typeof octokit?.rest?.pulls?.get !== 'function') {
+        throw new Error('GitHub API client is unavailable to read the pull request');
+      }
+      ({ data: current } = await octokit.rest.pulls.get({ owner, repo, pull_number: pr.number }));
+    }
+
+    const operation = customOperation || (current?.state === 'closed' ? 'down' : 'up');
+    if (operation === 'up') {
+      headSha = customRef
+        ? await resolveRef({ octokit, owner, repo, ref: customRef, log })
+        : (current?.head?.sha ?? '');
+    } else {
+      headSha = current?.head?.sha ?? pr?.head?.sha ?? '';
+    }
+
+    const suffixTarget = customKey ? encodeURIComponent(key) : pr.number;
+    const suffix = `${context.runId}-${context.runAttempt}-${suffixTarget}`;
+
+    if (operation === 'down') {
       const { environmentId, deleted } = await cleanup({
         client, key, projectSetup: inputs.projectSetup, idempotencyKey: `preview-down-${suffix}`, log, secrets,
       });
@@ -274,7 +377,7 @@ export async function run({ inputs, context, octokit, fetch, sleep, now, log, se
         idempotencyKey: `preview-claim-${suffix}`,
         timeoutMs: inputs.timeoutMs,
         sequence: hasCommand ? sequence : null,
-        revision: hasCommand ? headSha : '',
+        revision: (hasCommand || Boolean(customRef)) ? headSha : '',
         sleep,
         now,
         log,
@@ -331,7 +434,12 @@ export async function run({ inputs, context, octokit, fetch, sleep, now, log, se
         }
       }
 
-      Object.assign(result, { outcome: 'ready', environmentId: claimed.environmentId, url: claimed.url });
+      Object.assign(result, {
+        outcome: 'ready',
+        environmentId: claimed.environmentId,
+        url: claimed.url,
+        urls: formatUrlsOutput(claimed.links),
+      });
     }
   } catch (error) {
     if (error instanceof DriftverkError && error.code === 'preview_superseded') {
@@ -354,7 +462,7 @@ export async function run({ inputs, context, octokit, fetch, sleep, now, log, se
     Object.assign(result, { outcome: 'failed', error: parts.join('; '), environmentId: error?.environmentId ?? '' });
   }
 
-  if (commentEnabled) {
+  if (commentEnabled && pr) {
     try {
       const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
       const body = commentBody(result, runUrl, {

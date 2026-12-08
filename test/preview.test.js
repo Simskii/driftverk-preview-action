@@ -103,7 +103,7 @@ test('claim then running environment succeeds', async () => {
     },
   });
   const result = await h.go();
-  assert.deepEqual(result, { outcome: 'ready', url: 'https://p.acme.test/', environmentId: 'env-1', error: '' });
+  assert.deepEqual(result, { outcome: 'ready', url: 'https://p.acme.test/', urls: '{"3000":"https://p.acme.test/"}', environmentId: 'env-1', error: '' });
   const claim = h.calls[0];
   assert.equal(claim.path, `/v1/project-setups/${SETUP}/prepared-preview/claim`);
   assert.deepEqual(claim.body, { name: KEY });
@@ -203,7 +203,7 @@ test('non-public preview_port URL from GET environment is not posted as public U
     },
   });
   const result = await h.go();
-  assert.deepEqual(result, { outcome: 'ready', url: '', environmentId: 'env-1', error: '' });
+  assert.deepEqual(result, { outcome: 'ready', url: '', urls: '', environmentId: 'env-1', error: '' });
   assert.match(h.writes[0].body, /no public preview URL/);
   assert.ok(!h.writes[0].body.includes('3000-priv.acme.test'));
 });
@@ -222,7 +222,7 @@ test('fallback public URL from GET environment prefers listed preview_port', asy
     },
   });
   const result = await h.go();
-  assert.deepEqual(result, { outcome: 'ready', url: 'https://8080-pub.acme.test/', environmentId: 'env-1', error: '' });
+  assert.deepEqual(result, { outcome: 'ready', url: 'https://8080-pub.acme.test/', urls: '{"4000":"https://4000-pub.acme.test/","8080":"https://8080-pub.acme.test/"}', environmentId: 'env-1', error: '' });
 });
 
 test('409 preview_failed lookup warning is redacted', async () => {
@@ -269,7 +269,7 @@ test('closed PR with no environment succeeds without deleting', async () => {
       : undefined,
   });
   const result = await h.go();
-  assert.deepEqual(result, { outcome: 'absent', url: '', environmentId: '', error: '' });
+  assert.deepEqual(result, { outcome: 'absent', url: '', urls: '', environmentId: '', error: '' });
   assert.equal(h.calls.length, 1);
   assert.match(h.writes[0].body, /no preview to delete/);
 });
@@ -284,7 +284,7 @@ test('closed PR deletes the environment, following pagination', async () => {
     },
   });
   const result = await h.go();
-  assert.deepEqual(result, { outcome: 'deleted', url: '', environmentId: 'env-5', error: '' });
+  assert.deepEqual(result, { outcome: 'deleted', url: '', urls: '', environmentId: 'env-5', error: '' });
   assert.equal(h.calls[2].init.headers['Idempotency-Key'], 'preview-down-1001-1-7');
   assert.match(h.writes[0].body, /deleted \(PR closed\)/);
 });
