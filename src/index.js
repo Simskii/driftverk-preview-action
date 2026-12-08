@@ -24,6 +24,7 @@ async function main() {
         timeoutMs: parseTimeoutMinutes(core.getInput('timeout') || '12') * 60_000,
         key: core.getInput('key'),
         keys: core.getInput('keys'),
+        alias: core.getInput('alias'),
         ref: core.getInput('ref'),
         operation: core.getInput('operation'),
         command: core.getInput('command'),

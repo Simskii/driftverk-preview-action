@@ -33,6 +33,10 @@ inputs:
     description: Optional newline-separated extra preview keys to renew when operation is keep-alive (in addition to open non-fork pull requests). Each key must use lowercase letters, digits, and hyphens (max 63 characters).
     required: false
     default: ""
+  alias:
+    description: 'Optional preview URL alias (for example acme-web-${{ github.ref_name }}) producing https://<port>-<alias>.<preview-domain>/ instead of a UUID subdomain. Must be 1-57 lowercase letters, digits, or hyphens and cannot start or end with a hyphen. Only used for operation up; ignored for down and keep-alive.'
+    required: false
+    default: ""
   ref:
     description: Optional commit SHA or git ref to deploy. Defaults to the pull request head SHA. Non-SHA refs are resolved to a full commit SHA via the GitHub API (requires contents read). Not needed when operation is down or keep-alive.
     required: false
