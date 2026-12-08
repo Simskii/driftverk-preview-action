@@ -34,7 +34,7 @@ inputs:
     required: false
     default: ""
   alias:
-    description: 'Optional preview URL alias (for example acme-web-${{ github.ref_name }}) producing https://<port>-<alias>.<preview-domain>/ instead of a UUID subdomain. Must be 1-57 lowercase letters, digits, or hyphens and cannot start or end with a hyphen. Only used for operation up; ignored for down and keep-alive.'
+    description: 'Optional preview URL alias (for example acme-<branch name>) producing https://<port>-<alias>.<preview-domain>/ instead of a UUID subdomain. Must be 1-57 lowercase letters, digits, or hyphens and cannot start or end with a hyphen. Only used for operation up; ignored for down and keep-alive.'
     required: false
     default: ""
   ref:
