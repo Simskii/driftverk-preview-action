@@ -13,7 +13,7 @@ async function main() {
     const skipIfMissingKey = parseBoolean(core.getInput('skip-if-missing-key'), false);
     if (skipIfMissingKey && !apiKey.trim()) {
       core.notice('Skipping Driftverk preview because api-key is not set');
-      result = { outcome: 'skipped', url: '', environmentId: '', error: '' };
+      result = { outcome: 'skipped', url: '', urls: '', environmentId: '', error: '' };
     } else {
       if (!apiKey.trim()) throw new Error('Input required and not supplied: api-key');
       const inputs = {
@@ -22,6 +22,9 @@ async function main() {
         projectSetup: core.getInput('project-setup', { required: true }),
         apiUrl: core.getInput('api-url') || 'https://app.driftverk.com',
         timeoutMs: parseTimeoutMinutes(core.getInput('timeout') || '12') * 60_000,
+        key: core.getInput('key'),
+        ref: core.getInput('ref'),
+        operation: core.getInput('operation'),
         command: core.getInput('command'),
         repoDir: core.getInput('repo-dir'),
         artifactId: core.getInput('artifact-id'),
@@ -41,7 +44,7 @@ async function main() {
       result = await run({
         inputs,
         context,
-        octokit: github.getOctokit(githubToken),
+        octokit: githubToken ? github.getOctokit(githubToken) : null,
         fetch: globalThis.fetch,
         sleep: ms => new Promise(resolve => setTimeout(resolve, ms)),
         now: () => Date.now(),
@@ -50,10 +53,11 @@ async function main() {
       });
     }
   } catch (error) {
-    result = { outcome: 'failed', url: '', environmentId: '', error: redact(error?.message ?? error, secrets) };
+    result = { outcome: 'failed', url: '', urls: '', environmentId: '', error: redact(error?.message ?? error, secrets) };
   }
 
   core.setOutput('url', result.url);
+  core.setOutput('urls', result.urls);
   core.setOutput('environment-id', result.environmentId);
   core.setOutput('error', result.error);
   core.setOutput('status', result.outcome);

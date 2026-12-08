@@ -38,7 +38,7 @@ export function validateRepoDir(repoDir) {
 export function prepareUpdateCommand({ command, headSha, repoDir, envExports = [] }) {
   validateRepoDir(repoDir);
   if (!headSha || !FULL_SHA_RE.test(headSha)) {
-    throw new Error('Pull request head SHA is missing or invalid');
+    throw new Error('Commit SHA is missing or invalid');
   }
   if (command.includes('\0')) {
     throw new Error('command must not contain NUL characters');
