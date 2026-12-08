@@ -492,7 +492,7 @@ test('invalid operation and invalid custom key are rejected cleanly', async () =
   });
   const resBadOp = await hBadOp.go();
   assert.equal(resBadOp.outcome, 'failed');
-  assert.match(resBadOp.error, /Invalid operation "destroy": use up or down/);
+  assert.match(resBadOp.error, /Invalid operation "destroy": use up, down, or keep-alive/);
   assert.equal(hBadOp.calls.length, 0);
 
   // Invalid operation with PR event.
@@ -502,7 +502,7 @@ test('invalid operation and invalid custom key are rejected cleanly', async () =
   });
   const resBadOpPr = await hBadOpPr.go();
   assert.equal(resBadOpPr.outcome, 'failed');
-  assert.match(resBadOpPr.error, /Invalid operation "sync": use up or down/);
+  assert.match(resBadOpPr.error, /Invalid operation "sync": use up, down, or keep-alive/);
   assert.equal(hBadOpPr.pullsCalls.length, 0);
   assert.equal(hBadOpPr.calls.length, 0);
 
