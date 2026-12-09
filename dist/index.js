@@ -38439,6 +38439,10 @@ const CLEANUP_PENDING_DELAY_MS = 5_000;
 const FAILED_STATES = new Set(['failed', 'degraded', 'deleted']);
 const CUSTOM_KEY_RE = /^[a-z0-9-]{1,63}$/;
 const ALIAS_RE = /^[a-z0-9](?:[a-z0-9-]{0,55}[a-z0-9])?$/;
+const ALLOWED_CPU = new Set([1, 2, 4, 8]);
+const ALLOWED_MEMORY_GB = new Set([1, 2, 4, 8, 16]);
+const PLAIN_INT_RE = /^(?:0|[1-9][0-9]*)$/;
+const NUMBER_WITH_UNIT_RE = /^[0-9]+(?:\.[0-9]+)?\s*[a-zA-Z]+$/;
 
 function previewKey(repositoryId, prNumber) {
   const key = `gh-${repositoryId}-pr-${prNumber}`;
@@ -38466,6 +38470,40 @@ function parseAlias(value) {
     );
   }
   return alias;
+}
+
+function parseCpu(value) {
+  if (value === undefined || value === null) return null;
+  const raw = String(value).trim();
+  if (!raw) return null;
+  if (NUMBER_WITH_UNIT_RE.test(raw)) {
+    throw new Error(`Invalid cpu "${raw}": omit units and use a plain integer vCPU count (1, 2, 4, or 8)`);
+  }
+  if (!PLAIN_INT_RE.test(raw)) {
+    throw new Error(`Invalid cpu "${raw}": use a plain integer vCPU count (1, 2, 4, or 8)`);
+  }
+  const cpu = Number(raw);
+  if (!ALLOWED_CPU.has(cpu)) {
+    throw new Error(`Invalid cpu "${raw}": allowed values are 1, 2, 4, or 8 vCPU`);
+  }
+  return cpu;
+}
+
+function parseMemory(value) {
+  if (value === undefined || value === null) return null;
+  const raw = String(value).trim();
+  if (!raw) return null;
+  if (NUMBER_WITH_UNIT_RE.test(raw)) {
+    throw new Error(`Invalid memory "${raw}": omit units and use a plain integer in GB (1, 2, 4, 8, or 16)`);
+  }
+  if (!PLAIN_INT_RE.test(raw)) {
+    throw new Error(`Invalid memory "${raw}": use a plain integer in GB (1, 2, 4, 8, or 16)`);
+  }
+  const memoryGb = Number(raw);
+  if (!ALLOWED_MEMORY_GB.has(memoryGb)) {
+    throw new Error(`Invalid memory "${raw}": allowed values are 1, 2, 4, 8, or 16 GB`);
+  }
+  return memoryGb;
 }
 
 function parseKeys(value) {
@@ -38575,15 +38613,19 @@ async function readEnvironmentDetails({ client, environmentId, key, projectSetup
 }
 
 async function claimAndWait({
-  client, key, projectSetup, idempotencyKey, timeoutMs, sequence, revision, alias, sleep, now, log, secrets = [],
+  client, key, projectSetup, idempotencyKey, timeoutMs, sequence, revision, alias, cpu, memory, sleep, now, log, secrets = [],
 }) {
   const parsedAlias = parseAlias(alias);
+  const parsedCpu = parseCpu(cpu);
+  const parsedMemoryGb = parseMemory(memory);
   const deadline = now() + timeoutMs;
   const claimPath = `/v1/project-setups/${encodeURIComponent(projectSetup)}/prepared-preview/claim`;
   const claimBody = { name: key };
   if (sequence != null) claimBody.sequence = sequence;
   if (revision) claimBody.revision = revision;
   if (parsedAlias) claimBody.alias = parsedAlias;
+  if (parsedCpu != null) claimBody.cpu = parsedCpu;
+  if (parsedMemoryGb != null) claimBody.memory_mb = parsedMemoryGb * 1024;
 
   log.info('phase: claim');
   let response;
@@ -38853,6 +38895,8 @@ async function run({ inputs, context, octokit, fetch, sleep, now, log, setSecret
 
     key = customKey || previewKey(context.payload.repository?.id, pr.number);
     let alias = customOperation === 'up' ? parseAlias(inputs.alias) : '';
+    let cpu = customOperation === 'up' ? parseCpu(inputs.cpu) : null;
+    let memory = customOperation === 'up' ? parseMemory(inputs.memory) : null;
     const client = createClient({ apiUrl: inputs.apiUrl, apiKey, fetch });
 
     const needsPrRead = Boolean(pr) && (!customOperation || (customOperation === 'up' && !customRef));
@@ -38866,7 +38910,11 @@ async function run({ inputs, context, octokit, fetch, sleep, now, log, setSecret
 
     const operation = customOperation || (current?.state === 'closed' ? 'down' : 'up');
     if (operation === 'up') {
-      if (!customOperation) alias = parseAlias(inputs.alias);
+      if (!customOperation) {
+        alias = parseAlias(inputs.alias);
+        cpu = parseCpu(inputs.cpu);
+        memory = parseMemory(inputs.memory);
+      }
       headSha = customRef
         ? await resolveRef({ octokit, owner, repo, ref: customRef, log })
         : (current?.head?.sha ?? '');
@@ -38906,6 +38954,8 @@ async function run({ inputs, context, octokit, fetch, sleep, now, log, setSecret
         sequence: hasCommand ? sequence : null,
         revision: (hasCommand || Boolean(customRef)) ? headSha : '',
         alias,
+        cpu,
+        memory,
         sleep,
         now,
         log,
@@ -39045,6 +39095,8 @@ async function main() {
         key: getInput('key'),
         keys: getInput('keys'),
         alias: getInput('alias'),
+        cpu: getInput('cpu'),
+        memory: getInput('memory'),
         ref: getInput('ref'),
         operation: getInput('operation'),
         command: getInput('command'),

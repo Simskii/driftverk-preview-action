@@ -25,6 +25,8 @@ async function main() {
         key: core.getInput('key'),
         keys: core.getInput('keys'),
         alias: core.getInput('alias'),
+        cpu: core.getInput('cpu'),
+        memory: core.getInput('memory'),
         ref: core.getInput('ref'),
         operation: core.getInput('operation'),
         command: core.getInput('command'),
