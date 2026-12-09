@@ -240,7 +240,8 @@ export async function claimAndWait({
       log.info('phase: wait-poll done, state=running');
       const links = environmentPublicLinks(claim, env);
       const url = safeUrl(claim.preview_url) || environmentPublicUrl(env) || links[0]?.url || '';
-      return { environmentId, url, links, environment: env, deadline };
+      const customUrl = safeUrl(claim.custom_preview_url) || safeUrl(env?.custom_preview_url) || '';
+      return { environmentId, url, customUrl, links, environment: env, deadline };
     }
     if (FAILED_STATES.has(env.state) || env.desired_state === 'deleted') {
       throw Object.assign(
@@ -286,10 +287,10 @@ export async function cleanup({ client, key, projectSetup, idempotencyKey, log, 
   return { environmentId, deleted: true };
 }
 
-// Runs the action. Returns { outcome, url, urls, environmentId, error }; never throws.
+// Runs the action. Returns { outcome, url, customUrl, urls, environmentId, error }; never throws.
 export async function run({ inputs, context, octokit, fetch, sleep, now, log, setSecret = () => {} }) {
   const secrets = [inputs.apiKey, inputs.githubToken];
-  const result = { outcome: 'failed', url: '', urls: '', environmentId: '', error: '' };
+  const result = { outcome: 'failed', url: '', customUrl: '', urls: '', environmentId: '', error: '' };
 
   const apiKey = String(inputs.apiKey ?? '').trim();
   let skipIfMissingKey = false;
@@ -545,6 +546,7 @@ export async function run({ inputs, context, octokit, fetch, sleep, now, log, se
         outcome: 'ready',
         environmentId: claimed.environmentId,
         url: claimed.url,
+        customUrl: claimed.customUrl,
         urls: formatUrlsOutput(claimed.links),
       });
     }

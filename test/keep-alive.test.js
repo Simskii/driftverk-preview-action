@@ -206,6 +206,7 @@ test('keep-alive renews open PRs and extra keys without a pull_request event and
   assert.deepEqual(result, {
     outcome: 'renewed',
     url: '',
+    customUrl: '',
     urls: '',
     environmentId: '',
     error: '',
@@ -267,6 +268,7 @@ test('keep-alive skips missing environments, 404, and 409 preview_cleanup_pendin
   assert.deepEqual(result, {
     outcome: 'renewed',
     url: '',
+    customUrl: '',
     urls: '',
     environmentId: '',
     error: '',
@@ -448,6 +450,7 @@ test('keep-alive with zero targets succeeds with a notice without calling Driftv
   assert.deepEqual(result, {
     outcome: 'renewed',
     url: '',
+    customUrl: '',
     urls: '',
     environmentId: '',
     error: '',

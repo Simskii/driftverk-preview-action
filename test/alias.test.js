@@ -194,6 +194,7 @@ test('alias is sent in claim body when set and trimmed of surrounding whitespace
   assert.deepEqual(result, {
     outcome: 'ready',
     url: 'https://8080-acme-web-staging.acme.test/',
+    customUrl: '',
     urls: '{"8080":"https://8080-acme-web-staging.acme.test/"}',
     environmentId: 'env-alias-1',
     error: '',

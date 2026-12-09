@@ -152,7 +152,7 @@ jobs:
 | `comment` | no | `true` | Set to `false` to disable posting or updating the sticky pull request comment. Automatically skipped outside `pull_request` events. |
 | `comment-marker` | no | `<!-- driftverk-preview -->` | Single-line marker placed on line 1 of the comment. Supports `{sha}` (expanded to the full re-read PR head SHA). |
 | `comment-marker-prefix` | no | `""` | Optional single-line prefix matched against line 1 of existing comments (in addition to exact marker match), restricted to comments authored by `github-actions[bot]` or the token owner. Supports `{sha}`. |
-| `comment-template` | no | `""` | Custom comment body placed after the marker line. Supports `{status}`, `{url}`, `{links}`, `{error}`, `{run-url}`, and `{sha}`. Any template line referencing an empty `{url}` or `{error}` is omitted. |
+| `comment-template` | no | `""` | Custom comment body placed after the marker line. Supports `{status}`, `{url}`, `{custom-url}`, `{links}`, `{error}`, `{run-url}`, and `{sha}`. Any template line referencing an empty `{url}`, `{custom-url}`, or `{error}` is omitted. |
 | `port-labels` | no | `""` | Comma-separated `port=Label` pairs (e.g. `8080=Web,4000=API`) that label and order public port links (`- Label: <url>`); unlabeled public ports follow in port order. Links are only emitted when `status` is `ready`. |
 | `skip-if-missing-key` | no | `false` | When `true` and `api-key` is empty, logs a notice, sets `status=skipped`, and exits 0 without calling Driftverk or GitHub. |
 
@@ -160,7 +160,8 @@ jobs:
 
 | Output | Description |
 | --- | --- |
-| `url` | Public preview URL when available. Empty when there is no public port URL, on skip/supersede, and after cleanup. |
+| `url` | Public platform preview URL when available (portless `https://<preview-id>.<preview-domain>/` when eligible, otherwise port-prefixed). Empty when there is no public port URL, on skip/supersede/failure, and after cleanup. |
+| `custom-url` | Public preview URL on the organization's verified custom preview domain when available (for example `https://<preview-id>.preview.example.com/`). Empty string when no custom preview domain URL is available, on skip/supersede/failure, and after cleanup. |
 | `urls` | JSON object mapping public port numbers to their `https` preview URLs (for example `{"4000":"https://...","8080":"https://..."}`). Empty string when no public port URLs are available, on skip/supersede/failure, and after cleanup. |
 | `environment-id` | Driftverk environment ID when available (set on both `up` and `down`). Empty string when not available. |
 | `error` | Redacted error message on failure. Empty on success. |
@@ -186,7 +187,7 @@ When reading from a pull request, the action re-reads it from the GitHub API so 
 
 On failure (claim errors, wait timeouts, artifact lookup failures, HTTP errors after claim, or command failures/timeouts), the `error` output, job log, and pull request comment include redacted Driftverk environment details (`error_message`, `blocked_reason`, `last_failed_operation`) and, for nonzero command exits, a redacted tail of the last ~10 lines of command output. API keys, GitHub tokens, signed artifact URLs, bearer credentials, and URLs are always redacted.
 
-The sticky comment is identified by an exact trimmed first-line match on `comment-marker` (with `{sha}` expanded to the re-read PR head SHA) or a first-line prefix match on `comment-marker-prefix`, restricted to comments authored by `github-actions[bot]` or the authenticated token owner. Only public ports and plain `https` preview URLs are posted, formatted as `- Label: <url>` in `port-labels` order and emitted only when `status` is `ready`. By default the comment includes the main preview URL, the public port links, and `Commit: <sha7>`. If the comment cannot be written, the action logs a warning and still reports the Driftverk result.
+The sticky comment is identified by an exact trimmed first-line match on `comment-marker` (with `{sha}` expanded to the re-read PR head SHA) or a first-line prefix match on `comment-marker-prefix`, restricted to comments authored by `github-actions[bot]` or the authenticated token owner. Only public ports and plain `https` preview URLs are posted, formatted as `- Label: <url>` in `port-labels` order and emitted only when `status` is `ready`. By default the comment includes the custom preview URL (when available) followed by the platform preview URL, the public port links, and `Commit: <sha7>`. If the comment cannot be written, the action logs a warning and still reports the Driftverk result.
 
 ## Development
 
