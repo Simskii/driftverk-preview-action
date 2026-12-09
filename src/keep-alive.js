@@ -80,6 +80,7 @@ export async function runKeepAlive({
     return {
       outcome: 'renewed',
       url: '',
+      customUrl: '',
       urls: '',
       environmentId: '',
       error: '',
@@ -165,6 +166,7 @@ export async function runKeepAlive({
   return {
     outcome: failed.length > 0 ? 'failed' : 'renewed',
     url: '',
+    customUrl: '',
     urls: '',
     environmentId: '',
     error,

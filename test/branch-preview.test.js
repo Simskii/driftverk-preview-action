@@ -195,6 +195,7 @@ test('custom key, full SHA ref, and operation=up work without a pull_request eve
   assert.deepEqual(result, {
     outcome: 'ready',
     url: 'https://8080-branch.acme.test/',
+    customUrl: '',
     urls: JSON.stringify({
       4000: 'https://4000-branch.acme.test/',
       8080: 'https://8080-branch.acme.test/',
@@ -318,6 +319,7 @@ test('operation=down without PR event needs only key and sets environment-id on 
   assert.deepEqual(resDel, {
     outcome: 'deleted',
     url: '',
+    customUrl: '',
     urls: '',
     environmentId: 'env-del-1',
     error: '',
@@ -340,6 +342,7 @@ test('operation=down without PR event needs only key and sets environment-id on 
   assert.deepEqual(resAbsent, {
     outcome: 'absent',
     url: '',
+    customUrl: '',
     urls: '',
     environmentId: '',
     error: '',
@@ -363,6 +366,7 @@ test('operation=down without PR event needs only key and sets environment-id on 
   assert.deepEqual(res404, {
     outcome: 'absent',
     url: '',
+    customUrl: '',
     urls: '',
     environmentId: 'env-gone-2',
     error: '',

@@ -13,7 +13,7 @@ async function main() {
     const skipIfMissingKey = parseBoolean(core.getInput('skip-if-missing-key'), false);
     if (skipIfMissingKey && !apiKey.trim()) {
       core.notice('Skipping Driftverk preview because api-key is not set');
-      result = { outcome: 'skipped', url: '', urls: '', environmentId: '', error: '' };
+      result = { outcome: 'skipped', url: '', customUrl: '', urls: '', environmentId: '', error: '' };
     } else {
       if (!apiKey.trim()) throw new Error('Input required and not supplied: api-key');
       const inputs = {
@@ -58,10 +58,11 @@ async function main() {
       });
     }
   } catch (error) {
-    result = { outcome: 'failed', url: '', urls: '', environmentId: '', error: redact(error?.message ?? error, secrets) };
+    result = { outcome: 'failed', url: '', customUrl: '', urls: '', environmentId: '', error: redact(error?.message ?? error, secrets) };
   }
 
   core.setOutput('url', result.url);
+  core.setOutput('custom-url', result.customUrl ?? '');
   core.setOutput('urls', result.urls);
   core.setOutput('environment-id', result.environmentId);
   core.setOutput('error', result.error);
@@ -71,7 +72,10 @@ async function main() {
   core.setOutput('failed', result.failed === undefined ? '' : String(result.failed));
   core.setOutput('keep-alive-summary', result.keepAliveSummary ?? '');
   if (result.outcome === 'failed') core.setFailed(result.error);
-  else if (result.url) core.info(`Preview URL: ${result.url}`);
+  else {
+    if (result.customUrl) core.info(`Custom preview URL: ${result.customUrl}`);
+    if (result.url) core.info(`Preview URL: ${result.url}`);
+  }
 }
 
 main();

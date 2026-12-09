@@ -110,15 +110,19 @@ export function environmentDetails(env) {
   return details;
 }
 
-// A public URL from a GET environment record (preview_urls is an array of {port, url}).
-// Only ports in public_ports are public; an unlisted preview_port requires a signed grant.
+// A public URL from a GET environment record. Prefers env.preview_url when present and safe;
+// otherwise falls back to preview_urls filtered by public_ports (an unlisted preview_port requires a signed grant).
 export function environmentPublicUrl(env) {
+  const primary = safeUrl(env?.preview_url);
+  if (primary) return primary;
   if (!Array.isArray(env?.preview_urls) || !Array.isArray(env?.public_ports)) return '';
   const publicPorts = new Set(env.public_ports.map(Number));
   const publicUrls = env.preview_urls
     .map(entry => ({ port: Number(entry?.port), url: safeUrl(entry?.url) }))
     .filter(entry => entry.url && publicPorts.has(entry.port));
-  const main = env.preview_port != null ? publicUrls.find(entry => entry.port === Number(env.preview_port)) : null;
+  const preferredPort = env.preview_default_port != null ? Number(env.preview_default_port) : null;
+  const main = (preferredPort != null ? publicUrls.find(entry => entry.port === preferredPort) : null)
+    ?? (env.preview_port != null ? publicUrls.find(entry => entry.port === Number(env.preview_port)) : null);
   return main?.url ?? publicUrls[0]?.url ?? '';
 }
 

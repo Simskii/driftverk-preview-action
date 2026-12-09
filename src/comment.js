@@ -92,12 +92,14 @@ export function commentBody(result, runUrl, options = {}) {
   const sha7 = sha ? sha.slice(0, 7) : '';
   const marker = normalizeMarker(options.marker, sha);
   const url = safeUrl(result.url);
+  const customUrl = safeUrl(result.customUrl);
   const linksText = result.outcome === 'ready' ? formatPortLinks(options.links, options.portLabels) : '';
 
   if (options.template && String(options.template).trim() !== '') {
     const values = {
       status: result.outcome ?? '',
       url,
+      custom_url: customUrl,
       links: linksText,
       error: result.error ?? '',
       'run-url': safeUrl(runUrl),
@@ -107,9 +109,10 @@ export function commentBody(result, runUrl, options = {}) {
       .split(/\r?\n/)
       .filter(line => !(
         (line.includes('{url}') && !values.url) ||
+        (line.includes('{custom_url}') && !values.custom_url) ||
         (line.includes('{error}') && !values.error)
       ))
-      .map(line => line.replace(/\{(status|url|links|error|run-url|sha)\}/g, (_, key) => values[key]))
+      .map(line => line.replace(/\{(status|url|custom_url|links|error|run-url|sha)\}/g, (_, key) => values[key]))
       .join('\n');
     return `${marker}\n${rendered}`;
   }
@@ -118,8 +121,11 @@ export function commentBody(result, runUrl, options = {}) {
   switch (result.outcome) {
     case 'ready': {
       lines.push('**Driftverk preview:** ready');
-      if (url) {
-        lines.push('', `Preview: ${url}`);
+      if (customUrl && url && customUrl !== url) {
+        lines.push('', `Preview: ${customUrl}`, `Platform URL: ${url}`);
+        if (linksText) lines.push(linksText);
+      } else if (customUrl || url) {
+        lines.push('', `Preview: ${customUrl || url}`);
         if (linksText) lines.push(linksText);
       } else {
         lines.push('', 'The environment is running. It has no public preview URL.');

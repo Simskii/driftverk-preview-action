@@ -146,7 +146,7 @@ test('command success sends exact claim and execution bodies including quoting, 
   });
 
   const result = await h.go();
-  assert.deepEqual(result, { outcome: 'ready', url: 'https://8080-p.acme.test/', urls: '{"8080":"https://8080-p.acme.test/"}', environmentId: 'env-1', error: '' });
+  assert.deepEqual(result, { outcome: 'ready', url: 'https://8080-p.acme.test/', customUrl: '', urls: '{"8080":"https://8080-p.acme.test/"}', environmentId: 'env-1', error: '' });
 
   const claimCall = h.calls[0];
   assert.deepEqual(claimCall.body, { name: KEY, sequence: 1001, revision: HEAD_SHA });
@@ -324,7 +324,7 @@ test('409 preview_superseded on claim logs a notice, sets superseded outcome, an
   });
 
   const result = await h.go();
-  assert.deepEqual(result, { outcome: 'superseded', url: '', urls: '', environmentId: '', error: '' });
+  assert.deepEqual(result, { outcome: 'superseded', url: '', customUrl: '', urls: '', environmentId: '', error: '' });
   assert.equal(h.writes.length, 0);
   assert.ok(h.notices.some(line => /superseded/i.test(line)));
 });
@@ -357,7 +357,7 @@ test('cancelled execution caused by a newer sequence reports superseded without 
   });
 
   const result = await h.go();
-  assert.deepEqual(result, { outcome: 'superseded', url: '', urls: '', environmentId: 'env-1', error: '' });
+  assert.deepEqual(result, { outcome: 'superseded', url: '', customUrl: '', urls: '', environmentId: 'env-1', error: '' });
   assert.equal(h.writes.length, 0);
   assert.ok(h.notices.some(line => /superseded/i.test(line)));
 });
@@ -614,7 +614,7 @@ test('skip-if-missing-key skips without calling Driftverk or GitHub when true, a
     inputOverrides: { apiKey: '   ', skipIfMissingKey: true },
   });
   const resSkip = await hSkip.go();
-  assert.deepEqual(resSkip, { outcome: 'skipped', url: '', urls: '', environmentId: '', error: '' });
+  assert.deepEqual(resSkip, { outcome: 'skipped', url: '', customUrl: '', urls: '', environmentId: '', error: '' });
   assert.equal(hSkip.calls.length, 0);
   assert.equal(hSkip.writes.length, 0);
   assert.equal(hSkip.getPullsGetCalls(), 0);
@@ -639,7 +639,7 @@ test('skip-if-missing-key skips without calling Driftverk or GitHub when true, a
 test('fork pull requests skip with status skipped and log a notice', async () => {
   const h = harness({ fork: true });
   const result = await h.go();
-  assert.deepEqual(result, { outcome: 'skipped', url: '', urls: '', environmentId: '', error: '' });
+  assert.deepEqual(result, { outcome: 'skipped', url: '', customUrl: '', urls: '', environmentId: '', error: '' });
   assert.equal(h.calls.length, 0);
   assert.equal(h.writes.length, 0);
   assert.equal(h.getPullsGetCalls(), 0);
@@ -713,7 +713,7 @@ test('409 preview_superseded on execution POST finishes with superseded status a
     },
   });
   const res = await h.go();
-  assert.deepEqual(res, { outcome: 'superseded', url: '', urls: '', environmentId: 'env-1', error: '' });
+  assert.deepEqual(res, { outcome: 'superseded', url: '', customUrl: '', urls: '', environmentId: 'env-1', error: '' });
   assert.equal(h.writes.length, 0);
   assert.ok(h.notices.some(n => /superseded/i.test(n)));
 });

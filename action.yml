@@ -78,7 +78,7 @@ inputs:
     required: false
     default: ""
   comment-template:
-    description: Optional custom comment body placed after the marker. Supports {status}, {url}, {links}, {error}, {run-url}, and {sha}; lines containing an empty {url} or {error} are omitted.
+    description: Optional custom comment body placed after the marker. Supports {status}, {url}, {custom_url}, {links}, {error}, {run-url}, and {sha}; lines containing an empty {url}, {custom_url}, or {error} are omitted.
     required: false
     default: ""
   port-labels:
@@ -92,7 +92,9 @@ inputs:
 
 outputs:
   url:
-    description: Public preview URL when available. Empty when the environment has no public port URL, on skip/supersede, and after cleanup.
+    description: Public platform preview URL when available (portless when eligible, otherwise port-prefixed). Empty when the environment has no public port URL, on skip/supersede/failure, and after cleanup.
+  custom-url:
+    description: Public preview URL on the organization's verified custom preview domain when available. Empty when no custom preview domain URL is available, on skip/supersede/failure, and after cleanup.
   urls:
     description: JSON object mapping public port numbers to their https preview URLs (for example {"4000":"https://...","8080":"https://..."}). Empty string when no public port URLs are available, on skip/supersede/failure, and after cleanup.
   environment-id:

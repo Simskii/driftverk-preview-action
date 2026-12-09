@@ -37526,12 +37526,14 @@ function commentBody(result, runUrl, options = {}) {
   const sha7 = sha ? sha.slice(0, 7) : '';
   const marker = normalizeMarker(options.marker, sha);
   const url = safeUrl(result.url);
+  const customUrl = safeUrl(result.customUrl);
   const linksText = result.outcome === 'ready' ? formatPortLinks(options.links, options.portLabels) : '';
 
   if (options.template && String(options.template).trim() !== '') {
     const values = {
       status: result.outcome ?? '',
       url,
+      custom_url: customUrl,
       links: linksText,
       error: result.error ?? '',
       'run-url': safeUrl(runUrl),
@@ -37541,9 +37543,10 @@ function commentBody(result, runUrl, options = {}) {
       .split(/\r?\n/)
       .filter(line => !(
         (line.includes('{url}') && !values.url) ||
+        (line.includes('{custom_url}') && !values.custom_url) ||
         (line.includes('{error}') && !values.error)
       ))
-      .map(line => line.replace(/\{(status|url|links|error|run-url|sha)\}/g, (_, key) => values[key]))
+      .map(line => line.replace(/\{(status|url|custom_url|links|error|run-url|sha)\}/g, (_, key) => values[key]))
       .join('\n');
     return `${marker}\n${rendered}`;
   }
@@ -37552,8 +37555,11 @@ function commentBody(result, runUrl, options = {}) {
   switch (result.outcome) {
     case 'ready': {
       lines.push('**Driftverk preview:** ready');
-      if (url) {
-        lines.push('', `Preview: ${url}`);
+      if (customUrl && url && customUrl !== url) {
+        lines.push('', `Preview: ${customUrl}`, `Platform URL: ${url}`);
+        if (linksText) lines.push(linksText);
+      } else if (customUrl || url) {
+        lines.push('', `Preview: ${customUrl || url}`);
         if (linksText) lines.push(linksText);
       } else {
         lines.push('', 'The environment is running. It has no public preview URL.');
@@ -37850,15 +37856,19 @@ function environmentDetails(env) {
   return details;
 }
 
-// A public URL from a GET environment record (preview_urls is an array of {port, url}).
-// Only ports in public_ports are public; an unlisted preview_port requires a signed grant.
+// A public URL from a GET environment record. Prefers env.preview_url when present and safe;
+// otherwise falls back to preview_urls filtered by public_ports (an unlisted preview_port requires a signed grant).
 function environmentPublicUrl(env) {
+  const primary = safeUrl(env?.preview_url);
+  if (primary) return primary;
   if (!Array.isArray(env?.preview_urls) || !Array.isArray(env?.public_ports)) return '';
   const publicPorts = new Set(env.public_ports.map(Number));
   const publicUrls = env.preview_urls
     .map(entry => ({ port: Number(entry?.port), url: safeUrl(entry?.url) }))
     .filter(entry => entry.url && publicPorts.has(entry.port));
-  const main = env.preview_port != null ? publicUrls.find(entry => entry.port === Number(env.preview_port)) : null;
+  const preferredPort = env.preview_default_port != null ? Number(env.preview_default_port) : null;
+  const main = (preferredPort != null ? publicUrls.find(entry => entry.port === preferredPort) : null)
+    ?? (env.preview_port != null ? publicUrls.find(entry => entry.port === Number(env.preview_port)) : null);
   return main?.url ?? publicUrls[0]?.url ?? '';
 }
 
@@ -38315,6 +38325,7 @@ async function runKeepAlive({
     return {
       outcome: 'renewed',
       url: '',
+      customUrl: '',
       urls: '',
       environmentId: '',
       error: '',
@@ -38400,6 +38411,7 @@ async function runKeepAlive({
   return {
     outcome: failed.length > 0 ? 'failed' : 'renewed',
     url: '',
+    customUrl: '',
     urls: '',
     environmentId: '',
     error,
@@ -38648,7 +38660,8 @@ async function claimAndWait({
       log.info('phase: wait-poll done, state=running');
       const links = environmentPublicLinks(claim, env);
       const url = safeUrl(claim.preview_url) || environmentPublicUrl(env) || links[0]?.url || '';
-      return { environmentId, url, links, environment: env, deadline };
+      const customUrl = safeUrl(claim.custom_preview_url) || safeUrl(env?.custom_preview_url) || '';
+      return { environmentId, url, customUrl, links, environment: env, deadline };
     }
     if (FAILED_STATES.has(env.state) || env.desired_state === 'deleted') {
       throw Object.assign(
@@ -38694,10 +38707,10 @@ async function cleanup({ client, key, projectSetup, idempotencyKey, log, secrets
   return { environmentId, deleted: true };
 }
 
-// Runs the action. Returns { outcome, url, urls, environmentId, error }; never throws.
+// Runs the action. Returns { outcome, url, customUrl, urls, environmentId, error }; never throws.
 async function run({ inputs, context, octokit, fetch, sleep, now, log, setSecret = () => {} }) {
   const secrets = [inputs.apiKey, inputs.githubToken];
-  const result = { outcome: 'failed', url: '', urls: '', environmentId: '', error: '' };
+  const result = { outcome: 'failed', url: '', customUrl: '', urls: '', environmentId: '', error: '' };
 
   const apiKey = String(inputs.apiKey ?? '').trim();
   let skipIfMissingKey = false;
@@ -38953,6 +38966,7 @@ async function run({ inputs, context, octokit, fetch, sleep, now, log, setSecret
         outcome: 'ready',
         environmentId: claimed.environmentId,
         url: claimed.url,
+        customUrl: claimed.customUrl,
         urls: formatUrlsOutput(claimed.links),
       });
     }
@@ -39019,7 +39033,7 @@ async function main() {
     const skipIfMissingKey = parseBoolean(getInput('skip-if-missing-key'), false);
     if (skipIfMissingKey && !apiKey.trim()) {
       notice('Skipping Driftverk preview because api-key is not set');
-      result = { outcome: 'skipped', url: '', urls: '', environmentId: '', error: '' };
+      result = { outcome: 'skipped', url: '', customUrl: '', urls: '', environmentId: '', error: '' };
     } else {
       if (!apiKey.trim()) throw new Error('Input required and not supplied: api-key');
       const inputs = {
@@ -39064,10 +39078,11 @@ async function main() {
       });
     }
   } catch (error) {
-    result = { outcome: 'failed', url: '', urls: '', environmentId: '', error: redact(error?.message ?? error, secrets) };
+    result = { outcome: 'failed', url: '', customUrl: '', urls: '', environmentId: '', error: redact(error?.message ?? error, secrets) };
   }
 
   setOutput('url', result.url);
+  setOutput('custom-url', result.customUrl ?? '');
   setOutput('urls', result.urls);
   setOutput('environment-id', result.environmentId);
   setOutput('error', result.error);
@@ -39077,7 +39092,10 @@ async function main() {
   setOutput('failed', result.failed === undefined ? '' : String(result.failed));
   setOutput('keep-alive-summary', result.keepAliveSummary ?? '');
   if (result.outcome === 'failed') setFailed(result.error);
-  else if (result.url) info(`Preview URL: ${result.url}`);
+  else {
+    if (result.customUrl) info(`Custom preview URL: ${result.customUrl}`);
+    if (result.url) info(`Preview URL: ${result.url}`);
+  }
 }
 
 main();
