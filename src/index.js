@@ -27,6 +27,7 @@ async function main() {
         alias: core.getInput('alias'),
         cpu: core.getInput('cpu'),
         memory: core.getInput('memory'),
+        persistent: core.getInput('persistent'),
         ref: core.getInput('ref'),
         operation: core.getInput('operation'),
         command: core.getInput('command'),

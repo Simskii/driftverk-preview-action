@@ -45,6 +45,10 @@ inputs:
     description: Optional preview memory in GB (1, 2, 4, 8, or 16; plain integer without units). Overrides the project setup default when set. Only used for operation up; ignored for down and keep-alive.
     required: false
     default: ""
+  persistent:
+    description: Optional boolean (true or false). When true, marks the preview persistent so it is never auto-stopped or expired and is removed only by an explicit down. When explicitly false, sends persistent false on claim; omitted or empty leaves the field unset. Requires a control plane that supports persistent on claim. Only used for operation up; ignored for down and keep-alive.
+    required: false
+    default: ""
   ref:
     description: Optional commit SHA or git ref to deploy. Defaults to the pull request head SHA. Non-SHA refs are resolved to a full commit SHA via the GitHub API (requires contents read). Not needed when operation is down or keep-alive.
     required: false
