@@ -78,7 +78,7 @@ inputs:
     required: false
     default: ""
   comment-template:
-    description: Optional custom comment body placed after the marker. Supports {status}, {url}, {custom_url}, {links}, {error}, {run-url}, and {sha}; lines containing an empty {url}, {custom_url}, or {error} are omitted.
+    description: Optional custom comment body placed after the marker. Supports {status}, {url}, {custom-url}, {links}, {error}, {run-url}, and {sha}; lines containing an empty {url}, {custom-url}, or {error} are omitted.
     required: false
     default: ""
   port-labels:

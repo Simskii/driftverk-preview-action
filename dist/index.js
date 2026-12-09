@@ -37533,7 +37533,7 @@ function commentBody(result, runUrl, options = {}) {
     const values = {
       status: result.outcome ?? '',
       url,
-      custom_url: customUrl,
+      'custom-url': customUrl,
       links: linksText,
       error: result.error ?? '',
       'run-url': safeUrl(runUrl),
@@ -37543,10 +37543,10 @@ function commentBody(result, runUrl, options = {}) {
       .split(/\r?\n/)
       .filter(line => !(
         (line.includes('{url}') && !values.url) ||
-        (line.includes('{custom_url}') && !values.custom_url) ||
+        (line.includes('{custom-url}') && !values['custom-url']) ||
         (line.includes('{error}') && !values.error)
       ))
-      .map(line => line.replace(/\{(status|url|custom_url|links|error|run-url|sha)\}/g, (_, key) => values[key]))
+      .map(line => line.replace(/\{(status|url|custom-url|links|error|run-url|sha)\}/g, (_, key) => values[key]))
       .join('\n');
     return `${marker}\n${rendered}`;
   }

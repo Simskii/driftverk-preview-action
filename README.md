@@ -152,7 +152,7 @@ jobs:
 | `comment` | no | `true` | Set to `false` to disable posting or updating the sticky pull request comment. Automatically skipped outside `pull_request` events. |
 | `comment-marker` | no | `<!-- driftverk-preview -->` | Single-line marker placed on line 1 of the comment. Supports `{sha}` (expanded to the full re-read PR head SHA). |
 | `comment-marker-prefix` | no | `""` | Optional single-line prefix matched against line 1 of existing comments (in addition to exact marker match), restricted to comments authored by `github-actions[bot]` or the token owner. Supports `{sha}`. |
-| `comment-template` | no | `""` | Custom comment body placed after the marker line. Supports `{status}`, `{url}`, `{custom_url}`, `{links}`, `{error}`, `{run-url}`, and `{sha}`. Any template line referencing an empty `{url}`, `{custom_url}`, or `{error}` is omitted. |
+| `comment-template` | no | `""` | Custom comment body placed after the marker line. Supports `{status}`, `{url}`, `{custom-url}`, `{links}`, `{error}`, `{run-url}`, and `{sha}`. Any template line referencing an empty `{url}`, `{custom-url}`, or `{error}` is omitted. |
 | `port-labels` | no | `""` | Comma-separated `port=Label` pairs (e.g. `8080=Web,4000=API`) that label and order public port links (`- Label: <url>`); unlabeled public ports follow in port order. Links are only emitted when `status` is `ready`. |
 | `skip-if-missing-key` | no | `false` | When `true` and `api-key` is empty, logs a notice, sets `status=skipped`, and exits 0 without calling Driftverk or GitHub. |
 

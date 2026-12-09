@@ -409,7 +409,7 @@ test('custom-url is empty on failure after claim, supersede, skip, and cleanup',
   assert.equal(resDown.customUrl, '');
 });
 
-test('commentBody handles customUrl variants and {custom_url} template placeholder', () => {
+test('commentBody handles customUrl variants and {custom-url} template placeholder', () => {
   // Default comment when customUrl is absent: unchanged format.
   assert.equal(
     commentBody(
@@ -438,8 +438,8 @@ test('commentBody handles customUrl variants and {custom_url} template placehold
     `${MARKER}\n**Driftverk preview:** ready\n\nPreview: https://env-1.preview.example.com/`,
   );
 
-  // Template with {custom_url} present.
-  const template = 'Status: {status}\nCustom: {custom_url}\nPlatform: {url}\nError: {error}';
+  // Template with {custom-url} present.
+  const template = 'Status: {status}\nCustom: {custom-url}\nPlatform: {url}\nError: {error}';
   assert.equal(
     commentBody(
       {
@@ -454,7 +454,7 @@ test('commentBody handles customUrl variants and {custom_url} template placehold
     `${MARKER}\nStatus: ready\nCustom: https://env-1.preview.example.com/\nPlatform: https://env-1.acme.test/`,
   );
 
-  // Template with empty {custom_url} drops the {custom_url} line while keeping {url}.
+  // Template with empty {custom-url} drops the {custom-url} line while keeping {url}.
   assert.equal(
     commentBody(
       { outcome: 'ready', url: 'https://env-1.acme.test/', customUrl: '', error: '' },
@@ -464,18 +464,18 @@ test('commentBody handles customUrl variants and {custom_url} template placehold
     `${MARKER}\nStatus: ready\nPlatform: https://env-1.acme.test/`,
   );
 
-  // Non-recursive expansion: literal {custom_url} inside error is preserved.
+  // Non-recursive expansion: literal {custom-url} inside error is preserved.
   assert.equal(
     commentBody(
       {
         outcome: 'failed',
         url: 'https://env-1.acme.test/',
         customUrl: 'https://env-1.preview.example.com/',
-        error: 'literal {custom_url} token',
+        error: 'literal {custom-url} token',
       },
       'https://github.com/acme/web/actions/runs/1',
-      { template: 'err={error} custom={custom_url}' },
+      { template: 'err={error} custom={custom-url}' },
     ),
-    `${MARKER}\nerr=literal {custom_url} token custom=https://env-1.preview.example.com/`,
+    `${MARKER}\nerr=literal {custom-url} token custom=https://env-1.preview.example.com/`,
   );
 });
