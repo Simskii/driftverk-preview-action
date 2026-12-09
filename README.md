@@ -130,6 +130,25 @@ By default, previews inherit CPU and memory from the Driftverk project setup. Se
 
 `cpu` and `memory` can be set independently, only apply to `operation: up`, and are ignored for `down` and `keep-alive`.
 
+### Persistent previews
+
+Set `persistent: true` on `operation: up` to mark a preview as persistent (for example, a long-lived staging branch preview). A persistent preview is never auto-stopped or expired and is removed only by an explicit `down`. This requires a Driftverk control plane that supports `persistent` on claim.
+
+```yaml
+- uses: Simskii/driftverk-preview-action@v1
+  with:
+    api-key: ${{ secrets.DRIFTVERK_API_KEY }}
+    project-setup: ${{ vars.DRIFTVERK_PROJECT_SETUP }}
+    key: gh-${{ github.repository_id }}-pr-900001
+    alias: acme-web-staging
+    ref: ${{ github.sha }}
+    operation: up
+    persistent: true
+    command: ./scripts/preview-update.sh
+```
+
+When `persistent` is omitted or empty, the `persistent` field is not sent in the claim request so a later claim never clears an existing preview's persistence. Pass `persistent: false` explicitly to send `"persistent": false` on claim. `persistent` only applies to `operation: up` and is ignored for `down` and `keep-alive`.
+
 ### Keeping preview leases alive
 
 Use `operation: keep-alive` on a `schedule` (and/or `workflow_dispatch`) to renew leases for existing claimed previews without a `pull_request` event. It automatically includes every open non-fork pull request in the repository (`gh-<repoId>-pr-<number>`) plus any optional newline-separated extra preview keys in `keys`. It never starts or recreates environments.
@@ -172,6 +191,7 @@ jobs:
 | `alias` | no | `""` | Optional preview URL alias (for example `acme-web-${{ github.ref_name }}`) producing a readable URL like `https://8080-<alias>.<preview-domain>/` instead of a UUID subdomain. Trimmed of surrounding whitespace and validated locally against `^[a-z0-9](?:[a-z0-9-]{0,55}[a-z0-9])?$` (1–57 lowercase letters, digits, or hyphens; cannot start or end with a hyphen). Unique across active previews (`409 preview_alias_in_use` if used by another preview); re-claiming the same `key` with the same `alias` is idempotent. Only used when `operation` is `up`; ignored for `down` and `keep-alive`. |
 | `cpu` | no | `""` | Optional preview vCPU count (`1`, `2`, `4`, or `8`; plain integer without units). Overrides the project setup default when set and sent as `cpu` on claim. Only used when `operation` is `up`; ignored for `down` and `keep-alive`. |
 | `memory` | no | `""` | Optional preview memory in **GB** (`1`, `2`, `4`, `8`, or `16`; plain integer without units). Overrides the project setup default when set and sent as `memory_mb` (`memory * 1024`) on claim. Only used when `operation` is `up`; ignored for `down` and `keep-alive`. |
+| `persistent` | no | `""` | Optional boolean (`true` or `false`). When `true`, sends `"persistent": true` on claim so the preview is never auto-stopped or expired and is removed only by an explicit `down`. When explicitly `false`, sends `"persistent": false`; when omitted or empty, the field is not sent so a later claim never clears persistence. Requires a control plane that supports `persistent` on claim. Only used when `operation` is `up`; ignored for `down` and `keep-alive`. |
 | `ref` | no | `""` | Commit SHA or git ref (branch, tag, short SHA) to deploy. Defaults to the pull request head SHA. Non-SHA refs are resolved to a full lowercase commit SHA via the GitHub API (`contents: read`). Not needed when `operation` is `down` or `keep-alive`. |
 | `operation` | no | `""` | `up`, `down`, or `keep-alive`. Without it, pull request state decides (`open` → `up`, `closed` → `down`). Required outside `pull_request` events. |
 | `command` | no | `""` | Trusted shell command run as `root` inside the environment from its workspace (`workspace_path` or `repo-dir`) after checking out the target commit. |

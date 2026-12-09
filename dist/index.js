@@ -38506,6 +38506,17 @@ function parseMemory(value) {
   return memoryGb;
 }
 
+function parsePersistent(value) {
+  if (typeof value === 'boolean') return value;
+  if (value === undefined || value === null) return null;
+  const raw = String(value).trim();
+  if (!raw) return null;
+  const normalized = raw.toLowerCase();
+  if (normalized === 'true') return true;
+  if (normalized === 'false') return false;
+  throw new Error(`Invalid persistent "${raw}": use true or false`);
+}
+
 function parseKeys(value) {
   if (value === undefined || value === null) return [];
   const lines = Array.isArray(value) ? value : String(value).split(/\r?\n/);
@@ -38613,11 +38624,12 @@ async function readEnvironmentDetails({ client, environmentId, key, projectSetup
 }
 
 async function claimAndWait({
-  client, key, projectSetup, idempotencyKey, timeoutMs, sequence, revision, alias, cpu, memory, sleep, now, log, secrets = [],
+  client, key, projectSetup, idempotencyKey, timeoutMs, sequence, revision, alias, cpu, memory, persistent, sleep, now, log, secrets = [],
 }) {
   const parsedAlias = parseAlias(alias);
   const parsedCpu = parseCpu(cpu);
   const parsedMemoryGb = parseMemory(memory);
+  const parsedPersistent = parsePersistent(persistent);
   const deadline = now() + timeoutMs;
   const claimPath = `/v1/project-setups/${encodeURIComponent(projectSetup)}/prepared-preview/claim`;
   const claimBody = { name: key };
@@ -38626,6 +38638,7 @@ async function claimAndWait({
   if (parsedAlias) claimBody.alias = parsedAlias;
   if (parsedCpu != null) claimBody.cpu = parsedCpu;
   if (parsedMemoryGb != null) claimBody.memory_mb = parsedMemoryGb * 1024;
+  if (parsedPersistent !== null) claimBody.persistent = parsedPersistent;
 
   log.info('phase: claim');
   let response;
@@ -38897,6 +38910,7 @@ async function run({ inputs, context, octokit, fetch, sleep, now, log, setSecret
     let alias = customOperation === 'up' ? parseAlias(inputs.alias) : '';
     let cpu = customOperation === 'up' ? parseCpu(inputs.cpu) : null;
     let memory = customOperation === 'up' ? parseMemory(inputs.memory) : null;
+    let persistent = customOperation === 'up' ? parsePersistent(inputs.persistent) : null;
     const client = createClient({ apiUrl: inputs.apiUrl, apiKey, fetch });
 
     const needsPrRead = Boolean(pr) && (!customOperation || (customOperation === 'up' && !customRef));
@@ -38914,6 +38928,7 @@ async function run({ inputs, context, octokit, fetch, sleep, now, log, setSecret
         alias = parseAlias(inputs.alias);
         cpu = parseCpu(inputs.cpu);
         memory = parseMemory(inputs.memory);
+        persistent = parsePersistent(inputs.persistent);
       }
       headSha = customRef
         ? await resolveRef({ octokit, owner, repo, ref: customRef, log })
@@ -38956,6 +38971,7 @@ async function run({ inputs, context, octokit, fetch, sleep, now, log, setSecret
         alias,
         cpu,
         memory,
+        persistent,
         sleep,
         now,
         log,
@@ -39097,6 +39113,7 @@ async function main() {
         alias: getInput('alias'),
         cpu: getInput('cpu'),
         memory: getInput('memory'),
+        persistent: getInput('persistent'),
         ref: getInput('ref'),
         operation: getInput('operation'),
         command: getInput('command'),
