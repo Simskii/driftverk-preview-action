@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { run, parsePersistent } from '../src/preview.js';
+import { run, parsePersistent, parsePublic } from '../src/preview.js';
 
 const API_KEY = 'dvk_live_TESTSECRET';
 const GH_TOKEN = 'ghp_TESTSECRET';
@@ -290,7 +290,65 @@ test('invalid persistent value is rejected locally before any API calls', async 
   assert.match(hPrImplicit.writes[0].body, /failed: Invalid persistent "nope"/);
 });
 
-test('persistent is ignored for operation down (explicit and closed PR) and keep-alive', async () => {
+test('public accepts booleans and trimmed true/false strings and rejects other values', () => {
+  for (const value of [true, 'true', ' TRUE ']) assert.equal(parsePublic(value), true);
+  for (const value of [false, 'false', ' False ']) assert.equal(parsePublic(value), false);
+  for (const value of ['yes', 'no', '1', '0', 'on', 'off', 1, 0, NaN]) {
+    assert.throws(() => parsePublic(value), /Invalid public .*use true or false/);
+  }
+});
+
+test('public=false claims a private PR preview with empty URL outputs', async () => {
+  const running = claimSuccessHandler();
+  const h = harness({
+    inputOverrides: { public: 'false', persistent: 'true' },
+    handler: call => {
+      if (call.method === 'POST' && call.path.endsWith('/claim')) {
+        return json(200, { data: { environment_id: 'env-persist-1', source: 'spare' } });
+      }
+      return running(call);
+    },
+  });
+  const result = await h.go();
+  assert.equal(result.outcome, 'ready');
+  assert.deepEqual(h.calls[0].body, { name: 'gh-42-pr-7', persistent: true, public: false });
+  assert.equal(result.url, '');
+  assert.equal(result.customUrl, '');
+});
+
+test('public=true enables public URLs on a branch claim', async () => {
+  const h = harness({
+    context: nonPrContext(),
+    inputOverrides: { key: BRANCH_KEY, ref: SHA_1, operation: 'up', public: ' TRUE ' },
+    handler: claimSuccessHandler(),
+  });
+  const result = await h.go();
+  assert.equal(result.outcome, 'ready');
+  assert.deepEqual(h.calls[0].body, { name: BRANCH_KEY, revision: SHA_1, public: true });
+  assert.equal(result.url, 'https://8080-preview.example.com/');
+});
+
+test('omitted or empty public leaves the claim field unset', async () => {
+  for (const value of [undefined, null, '', '   ', '\t']) {
+    const h = harness({ inputOverrides: { public: value }, handler: claimSuccessHandler() });
+    assert.equal((await h.go()).outcome, 'ready');
+    assert.deepEqual(h.calls[0].body, { name: 'gh-42-pr-7' });
+  }
+});
+
+test('invalid public fails before ref resolution or claim on explicit and implicit up', async () => {
+  for (const operation of ['up', '']) {
+    const h = harness({ inputOverrides: { operation, public: 'yes', ref: 'staging' } });
+    const result = await h.go();
+    assert.equal(result.outcome, 'failed');
+    assert.match(result.error, /Invalid public "yes": use true or false/);
+    assert.equal(h.pullsCalls.length, operation ? 0 : 1);
+    assert.equal(h.commitCalls.length, 0);
+    assert.equal(h.calls.length, 0);
+  }
+});
+
+test('persistent and public are ignored for operation down (explicit and closed PR) and keep-alive', async () => {
   // 1) Explicit operation=down without PR ignores persistent (including invalid values).
   const hDown = harness({
     context: nonPrContext(),
@@ -298,6 +356,7 @@ test('persistent is ignored for operation down (explicit and closed PR) and keep
       key: BRANCH_KEY,
       operation: 'down',
       persistent: 'invalid',
+      public: 'invalid',
     },
     handler: call => {
       if (call.method === 'GET' && call.path === '/v1/environments') {
@@ -319,7 +378,7 @@ test('persistent is ignored for operation down (explicit and closed PR) and keep
   const hClosedPr = harness({
     context: prContext(),
     prState: 'closed',
-    inputOverrides: { persistent: 'true' },
+    inputOverrides: { persistent: 'true', public: 'invalid' },
     handler: call => {
       if (call.method === 'GET' && call.path === '/v1/environments') {
         return json(200, { data: [] });
@@ -339,6 +398,7 @@ test('persistent is ignored for operation down (explicit and closed PR) and keep
     inputOverrides: {
       operation: 'keep-alive',
       persistent: 'invalid',
+      public: 'invalid',
     },
     handler: call => {
       if (call.method === 'GET' && call.path === '/v1/environments') {
