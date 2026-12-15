@@ -86,7 +86,7 @@ export function parseMemory(value) {
   return memoryGb;
 }
 
-export function parsePersistent(value) {
+function parseOptionalBoolean(name, value) {
   if (typeof value === 'boolean') return value;
   if (value === undefined || value === null) return null;
   const raw = String(value).trim();
@@ -94,7 +94,15 @@ export function parsePersistent(value) {
   const normalized = raw.toLowerCase();
   if (normalized === 'true') return true;
   if (normalized === 'false') return false;
-  throw new Error(`Invalid persistent "${raw}": use true or false`);
+  throw new Error(`Invalid ${name} "${raw}": use true or false`);
+}
+
+export function parsePersistent(value) {
+  return parseOptionalBoolean('persistent', value);
+}
+
+export function parsePublic(value) {
+  return parseOptionalBoolean('public', value);
 }
 
 export function parseKeys(value) {
@@ -204,12 +212,13 @@ async function readEnvironmentDetails({ client, environmentId, key, projectSetup
 }
 
 export async function claimAndWait({
-  client, key, projectSetup, idempotencyKey, timeoutMs, sequence, revision, alias, cpu, memory, persistent, sleep, now, log, secrets = [],
+  client, key, projectSetup, idempotencyKey, timeoutMs, sequence, revision, alias, cpu, memory, persistent, public: isPublic, sleep, now, log, secrets = [],
 }) {
   const parsedAlias = parseAlias(alias);
   const parsedCpu = parseCpu(cpu);
   const parsedMemoryGb = parseMemory(memory);
   const parsedPersistent = parsePersistent(persistent);
+  const parsedPublic = parsePublic(isPublic);
   const deadline = now() + timeoutMs;
   const claimPath = `/v1/project-setups/${encodeURIComponent(projectSetup)}/prepared-preview/claim`;
   const claimBody = { name: key };
@@ -219,6 +228,7 @@ export async function claimAndWait({
   if (parsedCpu != null) claimBody.cpu = parsedCpu;
   if (parsedMemoryGb != null) claimBody.memory_mb = parsedMemoryGb * 1024;
   if (parsedPersistent !== null) claimBody.persistent = parsedPersistent;
+  if (parsedPublic !== null) claimBody.public = parsedPublic;
 
   log.info('phase: claim');
   let response;
@@ -491,6 +501,7 @@ export async function run({ inputs, context, octokit, fetch, sleep, now, log, se
     let cpu = customOperation === 'up' ? parseCpu(inputs.cpu) : null;
     let memory = customOperation === 'up' ? parseMemory(inputs.memory) : null;
     let persistent = customOperation === 'up' ? parsePersistent(inputs.persistent) : null;
+    let isPublic = customOperation === 'up' ? parsePublic(inputs.public) : null;
     const client = createClient({ apiUrl: inputs.apiUrl, apiKey, fetch });
 
     const needsPrRead = Boolean(pr) && (!customOperation || (customOperation === 'up' && !customRef));
@@ -509,6 +520,7 @@ export async function run({ inputs, context, octokit, fetch, sleep, now, log, se
         cpu = parseCpu(inputs.cpu);
         memory = parseMemory(inputs.memory);
         persistent = parsePersistent(inputs.persistent);
+        isPublic = parsePublic(inputs.public);
       }
       headSha = customRef
         ? await resolveRef({ octokit, owner, repo, ref: customRef, log })
@@ -552,6 +564,7 @@ export async function run({ inputs, context, octokit, fetch, sleep, now, log, se
         cpu,
         memory,
         persistent,
+        public: isPublic,
         sleep,
         now,
         log,
